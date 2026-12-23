@@ -1,0 +1,57 @@
+"""FastAPI dependencies for DB sessions and per-user auth."""
+
+from __future__ import annotations
+
+from collections.abc import Generator
+
+import jwt
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.orm import Session
+
+from app.core.security import decode_access_token
+from app.db.models import User
+from app.db.session import get_session
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_db() -> Generator[Session, None, None]:
+    yield from get_session()
+
+
+def get_user_from_token(db: Session, token: str) -> User:
+    try:
+        payload = decode_access_token(token)
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired bearer token",
+        ) from exc
+
+    user_id = payload.get("sub")
+    if not isinstance(user_id, str):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid bearer token payload",
+        )
+
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found for token",
+        )
+    return user
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer token",
+        )
+    return get_user_from_token(db, credentials.credentials)
