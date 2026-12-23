@@ -3,7 +3,7 @@
 from collections.abc import Generator
 
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -12,10 +12,12 @@ from app.core.config import settings
 
 def build_engine(database_url: str) -> Engine:
     """Create a SQLAlchemy engine tuned for Postgres (Neon) or SQLite."""
+    url = make_url(database_url)
     kwargs: dict = {"pool_pre_ping": True}
-    if database_url.startswith("sqlite"):
+    if url.get_backend_name() == "sqlite":
         kwargs["connect_args"] = {"check_same_thread": False}
-        if database_url in ("sqlite://", "sqlite:///:memory:") or ":memory:" in database_url:
+        is_memory = url.database in (None, "", ":memory:")
+        if is_memory:
             kwargs["poolclass"] = StaticPool
     return create_engine(database_url, **kwargs)
 

@@ -263,3 +263,23 @@ def test_profile_patch_null_and_empty_list_rules(client: TestClient) -> None:
     assert body["city"] == "Mumbai"
     assert body["default_budget"] == 600
 
+
+def test_build_engine_uses_static_pool_for_in_memory_sqlite_variants(tmp_path: Path) -> None:
+    from sqlalchemy.pool import StaticPool
+
+    from app.db.session import build_engine
+
+    for url in ("sqlite://", "sqlite:///:memory:", "sqlite+pysqlite://", "sqlite+pysqlite:///:memory:"):
+        eng = build_engine(url)
+        try:
+            assert isinstance(eng.pool, StaticPool), f"Expected StaticPool for {url}"
+        finally:
+            eng.dispose()
+
+    file_eng = build_engine(f"sqlite:///{tmp_path / 'file.sqlite3'}")
+    try:
+        assert not isinstance(file_eng.pool, StaticPool)
+    finally:
+        file_eng.dispose()
+
+
