@@ -1,5 +1,7 @@
 """FastAPI application entrypoint."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import math
 from typing import Any
 
@@ -11,11 +13,18 @@ from fastapi.responses import JSONResponse
 
 from app.api.routes import auth, cart, eval_token, orders, profile, restaurants
 from app.core.config import settings
+from app.mcp_server import build_mcp_asgi_app, get_mcp_http_app, mcp_server
 from app.services.guardrails import GuardrailViolationError
 
 
 def create_app() -> FastAPI:
-    application = FastAPI(title="Twiggy Genie API", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        get_mcp_http_app()
+        async with mcp_server.session_manager.run():
+            yield
+
+    application = FastAPI(title="Twiggy Genie API", version="0.1.0", lifespan=lifespan)
 
     application.add_middleware(
         CORSMiddleware,
@@ -55,6 +64,10 @@ def create_app() -> FastAPI:
     application.include_router(restaurants.router, prefix="/api")
     application.include_router(cart.router, prefix="/api")
     application.include_router(orders.router, prefix="/api")
+
+    # Mount authenticated Streamable HTTP MCP server at /mcp (no 307 redirects on POST /mcp).
+    mcp_asgi = build_mcp_asgi_app()
+    application.add_route("/mcp", mcp_asgi, methods=["GET", "POST", "DELETE"])
 
     @application.get("/health", tags=["health"])
     def health() -> dict[str, str]:
