@@ -152,7 +152,7 @@ class Order(Base):
     subtotal: Mapped[int] = mapped_column(Integer, nullable=False)
     eta_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     delivery_address: Mapped[str] = mapped_column(String(255), nullable=False, default="")
-    confirmation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    confirmation_id: Mapped[str | None] = mapped_column(String(36), unique=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     status_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)

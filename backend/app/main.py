@@ -1,10 +1,17 @@
 """FastAPI application entrypoint."""
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+import math
+from typing import Any
 
-from app.api.routes import auth, eval_token, profile
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api.routes import auth, cart, eval_token, orders, profile, restaurants
 from app.core.config import settings
+from app.services.guardrails import GuardrailViolationError
 
 
 def create_app() -> FastAPI:
@@ -18,9 +25,36 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @application.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        def _sanitize(obj: Any) -> Any:
+            if isinstance(obj, float) and not math.isfinite(obj):
+                return str(obj)
+            if isinstance(obj, dict):
+                return {k: _sanitize(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_sanitize(item) for item in obj]
+            return obj
+
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize(jsonable_encoder(exc.errors()))},
+        )
+
+    @application.exception_handler(GuardrailViolationError)
+    async def guardrail_exception_handler(
+        _request: Request, exc: GuardrailViolationError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+
     application.include_router(auth.router, prefix="/api")
     application.include_router(profile.router, prefix="/api")
     application.include_router(eval_token.router, prefix="/api")
+    application.include_router(restaurants.router, prefix="/api")
+    application.include_router(cart.router, prefix="/api")
+    application.include_router(orders.router, prefix="/api")
 
     @application.get("/health", tags=["health"])
     def health() -> dict[str, str]:

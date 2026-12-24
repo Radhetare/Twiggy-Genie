@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
@@ -10,18 +11,31 @@ from app.core.constants import normalize_allergens, normalize_city
 
 DietType = Literal["veg", "jain", "eggetarian", "nonveg"]
 MAX_BCRYPT_PASSWORD_BYTES = 72
+MAX_ADDRESS_LENGTH = 255
+MAX_INT32 = 2_147_483_647
+
+
+def _validate_finite_coord(value: float | None) -> float | None:
+    if value is not None and not math.isfinite(value):
+        raise ValueError("Coordinate must be a finite number")
+    return value
 
 
 class SignupRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6, max_length=128)
     city: str = "Bengaluru"
-    address: str = ""
+    address: str = Field(default="", max_length=MAX_ADDRESS_LENGTH)
     lat: float | None = None
     lng: float | None = None
     diet: DietType = "veg"
     allergens: list[str] = Field(default_factory=list)
-    default_budget: int = Field(default=500, ge=0)
+    default_budget: int = Field(default=500, ge=0, le=MAX_INT32)
+
+    @field_validator("lat", "lng")
+    @classmethod
+    def _validate_coords(cls, value: float | None) -> float | None:
+        return _validate_finite_coord(value)
 
     @field_validator("password")
     @classmethod
@@ -63,12 +77,17 @@ class ProfileResponse(BaseModel):
 
 class ProfileUpdateRequest(BaseModel):
     city: str | None = None
-    address: str | None = None
+    address: str | None = Field(default=None, max_length=MAX_ADDRESS_LENGTH)
     lat: float | None = None
     lng: float | None = None
     diet: DietType | None = None
     allergens: list[str] | None = None
-    default_budget: int | None = Field(default=None, ge=0)
+    default_budget: int | None = Field(default=None, ge=0, le=MAX_INT32)
+
+    @field_validator("lat", "lng")
+    @classmethod
+    def _validate_coords(cls, value: float | None) -> float | None:
+        return _validate_finite_coord(value)
 
     @field_validator("city")
     @classmethod
@@ -101,7 +120,7 @@ class EvalTokenRequest(BaseModel):
     diet: DietType = "veg"
     allergens: list[str] = Field(default_factory=list)
     city: str = "Bengaluru"
-    budget: int = Field(default=500, ge=0)
+    budget: int = Field(default=500, ge=0, le=MAX_INT32)
 
     @field_validator("city")
     @classmethod
