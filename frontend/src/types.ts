@@ -1,0 +1,87 @@
+export type DietType = "veg" | "jain" | "eggetarian" | "nonveg";
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  city: string;
+  address: string;
+  lat: number;
+  lng: number;
+  diet: DietType;
+  allergens: string[];
+  default_budget: number;
+  is_eval_user: boolean;
+}
+
+export interface CartItem {
+  dish_id: string;
+  name: string;
+  veg_type: string;
+  jain_friendly: boolean;
+  spice_level: number;
+  allergens: string[];
+  unit_price: number;
+  quantity: number;
+  line_total: number;
+  prep_minutes: number;
+}
+
+export interface Cart {
+  restaurant_id: string | null;
+  restaurant_name: string | null;
+  restaurant_is_open: boolean | null;
+  version: number;
+  items: CartItem[];
+  item_count: number;
+  subtotal: number;
+  estimated_prep_minutes: number;
+}
+
+export interface GuardrailWarning {
+  code: string;
+  message: string;
+  details: Record<string, unknown>;
+}
+
+export interface OrderPreview {
+  confirmation_id: string;
+  cart_version: number;
+  restaurant_id: string;
+  restaurant_name: string;
+  items: CartItem[];
+  subtotal: number;
+  eta_minutes: number;
+  delivery_address: string;
+  requires_high_value_confirm: boolean;
+  high_value_confirmed: boolean;
+  expires_at: string;
+  warnings: GuardrailWarning[];
+}
+
+export interface Order {
+  id: string;
+  restaurant_id: string;
+  restaurant_name: string | null;
+  status: string;
+  subtotal: number;
+  eta_minutes: number;
+  delivery_address: string;
+  created_at: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "error";
+  text: string;
+  provider?: string;
+}
+
+export interface ToolTraceItem {
+  call_id: string;
+  name: string;
+  provider?: string;
+  arguments: Record<string, unknown>;
+  is_error?: boolean;
+  result?: unknown;
+  status: "running" | "ok" | "error";
+}
