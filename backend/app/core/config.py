@@ -34,9 +34,9 @@ class Settings(BaseSettings):
         return cleaned
 
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash-lite"
+    gemini_model: str = "gemini-3.5-flash-lite"
     groq_api_key: str | None = None
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
 
     high_value_threshold: int = 2000
     confirmation_ttl_seconds: int = 600

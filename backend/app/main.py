@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import auth, cart, eval_token, orders, profile, restaurants
+from app.api.routes import auth, cart, chat, eval_token, orders, profile, restaurants
 from app.core.config import settings
 from app.mcp_server import build_mcp_asgi_app, get_mcp_http_app, mcp_server
 from app.services.guardrails import GuardrailViolationError
@@ -64,6 +64,7 @@ def create_app() -> FastAPI:
     application.include_router(restaurants.router, prefix="/api")
     application.include_router(cart.router, prefix="/api")
     application.include_router(orders.router, prefix="/api")
+    application.include_router(chat.router, prefix="/api")
 
     # Mount authenticated Streamable HTTP MCP server at /mcp (no 307 redirects on POST /mcp).
     mcp_asgi = build_mcp_asgi_app()
