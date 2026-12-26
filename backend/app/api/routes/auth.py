@@ -7,9 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_db
+from app.api.deps import bearer_scheme, get_current_user, get_db
+from fastapi.security import HTTPAuthorizationCredentials
 from app.core.constants import CITY_CENTROIDS
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import create_access_token, hash_password, revoke_token, verify_password
 from app.db.models import User
 from app.schemas.auth import AuthResponse, LoginRequest, ProfileResponse, SignupRequest
 
@@ -71,3 +72,12 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> AuthResponse:
 @router.get("/me", response_model=ProfileResponse)
 def me(current_user: User = Depends(get_current_user)) -> ProfileResponse:
     return ProfileResponse.model_validate(current_user)
+
+
+@router.post("/logout")
+def logout(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> dict[str, bool]:
+    if credentials is not None and credentials.scheme.lower() == "bearer":
+        revoke_token(credentials.credentials)
+    return {"logged_out": True}

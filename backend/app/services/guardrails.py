@@ -51,7 +51,12 @@ def ensure_restaurant_open(restaurant: Restaurant) -> None:
         )
 
 
-def ensure_dish_allowed_for_user(dish: Dish, user: User) -> None:
+def ensure_dish_allowed_for_user(
+    dish: Dish,
+    user: User,
+    *,
+    extra_allergens: list[str] | set[str] | None = None,
+) -> None:
     """Enforce hard diet and allergen gates purely from structured DB fields."""
     diet = (user.diet or "nonveg").strip().lower()
     veg_type = (dish.veg_type or "").strip().lower()
@@ -87,6 +92,8 @@ def ensure_dish_allowed_for_user(dish: Dish, user: User) -> None:
             )
 
     user_allergens = set(normalize_allergens(user.allergens))
+    if extra_allergens:
+        user_allergens |= set(normalize_allergens(list(extra_allergens)))
     dish_allergens = set(normalize_allergens(dish.allergens))
     conflicts = sorted(user_allergens & dish_allergens)
     if conflicts:

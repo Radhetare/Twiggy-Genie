@@ -72,6 +72,9 @@ export const api = {
 
   me: (token: string) => request<UserProfile>("/api/auth/me", token),
 
+  logout: (token: string) =>
+    request<{ logged_out: boolean }>("/api/auth/logout", token, { method: "POST" }),
+
   updateProfile: (
     token: string,
     payload: Partial<Pick<UserProfile, "city" | "diet" | "allergens" | "default_budget">>

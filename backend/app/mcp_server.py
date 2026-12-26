@@ -178,6 +178,24 @@ def tool_view_cart() -> CallToolResult:
 
 
 @mcp_server.tool(
+    name="clear_cart",
+    description="Remove all items from the authenticated user's cart, leaving it completely empty.",
+)
+def tool_clear_cart() -> CallToolResult:
+    return _run_for_user(lambda s, u: cart_service.clear_cart(s, u).model_dump(mode="json"))
+
+
+@mcp_server.tool(
+    name="remove_from_cart",
+    description="Remove a specific dish from the authenticated user's cart by dish_id.",
+)
+def tool_remove_from_cart(dish_id: str) -> CallToolResult:
+    return _run_for_user(
+        lambda s, u: cart_service.remove_cart_item(s, u, dish_id=dish_id).model_dump(mode="json")
+    )
+
+
+@mcp_server.tool(
     name="preview_order",
     description=(
         "Preview the current cart order and issue a single-use, expiring confirmation_id "
@@ -218,6 +236,16 @@ def tool_place_order(
         lambda s, u: orders_service.place_order(
             s, u, confirmation_id=confirmation_id, delivery_address=delivery_address
         ).model_dump(mode="json")
+    )
+
+
+@mcp_server.tool(
+    name="list_orders",
+    description="List all past and active orders placed by the authenticated user (including cancelled ones).",
+)
+def tool_list_orders() -> CallToolResult:
+    return _run_for_user(
+        lambda s, u: [o.model_dump(mode="json") for o in orders_service.list_orders(s, u)]
     )
 
 

@@ -66,19 +66,21 @@ def test_chat_requires_auth(agent_client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_llm_gemini_to_groq_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_llm_groq_to_gemini_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    llm_mod.reset_provider_cooldowns()
     monkeypatch.setattr(settings, "gemini_api_key", "real-gemini-key")
     monkeypatch.setattr(settings, "groq_api_key", "real-groq-key")
 
-    groq_ok = LLMResponse(provider="groq", model="llama-3.3-70b-versatile", text="Fallback ok!")
+    gemini_ok = LLMResponse(provider="gemini", model="gemini-3.5-flash-lite", text="Fallback ok!")
     with (
-        patch.object(llm_mod, "call_gemini", new=AsyncMock(side_effect=RuntimeError("429 rate limited"))),
-        patch.object(llm_mod, "call_groq", new=AsyncMock(return_value=groq_ok)) as groq_mock,
+        patch.object(llm_mod, "call_groq", new=AsyncMock(side_effect=RuntimeError("429 rate limited"))),
+        patch.object(llm_mod, "call_gemini", new=AsyncMock(return_value=gemini_ok)) as gemini_mock,
     ):
         resp = await llm_mod.call_with_fallback([{"role": "user", "content": "hi"}], "sys")
-        assert resp.provider == "groq"
+        assert resp.provider == "gemini"
         assert resp.text == "Fallback ok!"
-        groq_mock.assert_awaited_once()
+        gemini_mock.assert_awaited_once()
+    llm_mod.reset_provider_cooldowns()
 
 
 def test_chat_sse_tool_loop_cart_event_and_reset(agent_client: TestClient, db_session: Session) -> None:
@@ -160,7 +162,7 @@ def test_chat_guardrail_error_passthrough_and_missing_keys(
     # When neither provider key is configured, SSE emits clear error event.
     monkeypatch.setattr(settings, "gemini_api_key", "your-gemini-api-key")
     monkeypatch.setattr(settings, "groq_api_key", "your-groq-api-key")
-    no_key_resp = agent_client.post("/api/chat", headers=headers, json={"message": "hello", "session_id": "s3"})
+    no_key_resp = agent_client.post("/api/chat", headers=headers, json={"message": "find me veg food", "session_id": "s3"})
     no_key_events = _parse_sse(no_key_resp.text)
     assert no_key_events[-1][0] == "error"
     assert "GEMINI_API_KEY" in no_key_events[-1][1]["message"]

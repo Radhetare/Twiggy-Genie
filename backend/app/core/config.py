@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
     eval_jwt_expire_minutes: int = 120
+    session_idle_seconds: int = 120
+    eval_api_key: str | None = None
 
     @field_validator("jwt_secret")
     @classmethod

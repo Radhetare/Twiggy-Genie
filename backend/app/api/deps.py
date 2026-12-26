@@ -9,7 +9,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from app.core.security import decode_access_token
+from app.core.security import decode_access_token, touch_session_and_check_idle
 from app.db.models import User
 from app.db.session import get_session
 
@@ -23,10 +23,11 @@ def get_db() -> Generator[Session, None, None]:
 def get_user_from_token(db: Session, token: str) -> User:
     try:
         payload = decode_access_token(token)
+        touch_session_and_check_idle(payload)
     except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired bearer token",
+            detail="Invalid, revoked, or expired bearer token",
         ) from exc
 
     user_id = payload.get("sub")

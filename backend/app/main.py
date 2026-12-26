@@ -15,14 +15,18 @@ from app.api.routes import auth, cart, chat, eval_token, orders, profile, restau
 from app.core.config import settings
 from app.mcp_server import build_mcp_asgi_app, get_mcp_http_app, mcp_server
 from app.services.guardrails import GuardrailViolationError
+from app.services.llm import close_http_client
 
 
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         get_mcp_http_app()
-        async with mcp_server.session_manager.run():
-            yield
+        try:
+            async with mcp_server.session_manager.run():
+                yield
+        finally:
+            await close_http_client()
 
     application = FastAPI(title="Twiggy Genie API", version="0.1.0", lifespan=lifespan)
 
@@ -30,9 +34,17 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "X-Eval-Api-Key"],
     )
+
+    @application.middleware("http")
+    async def add_security_headers(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(
