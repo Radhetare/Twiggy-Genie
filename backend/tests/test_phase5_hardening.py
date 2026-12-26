@@ -300,3 +300,53 @@ def test_security_audit_tier1_idle_and_eval_gating(
             json={"message": "just preview and order now", "session_id": "turn_s1"},
         )
     assert "USER_CONFIRMATION_REQUIRED" in resp_t.text
+
+
+def test_security_audit_tier2_rate_limit_eval_chat_and_simulator_gate(
+    client: TestClient, seeded_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.rate_limit import reset_rate_limits
+
+    reset_rate_limits()
+
+    # 1. Eval users are blocked from calling /api/chat (prevents free LLM quota drain)
+    monkeypatch.setattr(settings, "eval_api_key", None)
+    monkeypatch.setattr(settings, "allow_eval_chat", False)
+    eval_tok = client.post(
+        "/api/eval/token",
+        json={"city": "Bengaluru", "diet": "veg", "allergens": [], "budget": 500},
+    ).json()["token"]
+    blocked_chat = client.post(
+        "/api/chat",
+        headers={"Authorization": f"Bearer {eval_tok}"},
+        json={"message": "hello"},
+    )
+    assert blocked_chat.status_code == 403
+
+    # 2. Rate limiting blocks login brute-force attempts with 429 + Retry-After
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    reset_rate_limits()
+    statuses = [
+        client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": "203.0.113.10"},
+            json={"email": "nobody@example.com", "password": "wrong-password"},
+        ).status_code
+        for _ in range(11)
+    ]
+    assert statuses[:10] == [401] * 10
+    assert statuses[10] == 429
+    last_resp = client.post(
+        "/api/auth/login",
+        headers={"X-Forwarded-For": "203.0.113.10"},
+        json={"email": "nobody@example.com", "password": "wrong-password"},
+    )
+    assert last_resp.status_code == 429
+    assert "Retry-After" in last_resp.headers
+    reset_rate_limits()
+
+    # 3. /api/orders/{id}/advance returns 403 when ENABLE_ORDER_SIMULATOR=false
+    monkeypatch.setattr(settings, "enable_order_simulator", False)
+    hdrs = _signup_headers(client, "sim_gate@example.com", diet="nonveg")
+    adv = client.post("/api/orders/some-order-id/advance", headers=hdrs)
+    assert adv.status_code == 403

@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     eval_jwt_expire_minutes: int = 120
     session_idle_seconds: int = 120
     eval_api_key: str | None = None
+    allow_eval_chat: bool = False
+    rate_limit_enabled: bool = True
+    enable_order_simulator: bool = True
 
     @field_validator("jwt_secret")
     @classmethod

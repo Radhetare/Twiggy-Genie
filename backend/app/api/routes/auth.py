@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import bearer_scheme, get_current_user, get_db
-from fastapi.security import HTTPAuthorizationCredentials
 from app.core.constants import CITY_CENTROIDS
+from app.core.rate_limit import check_rate_limit
 from app.core.security import create_access_token, hash_password, revoke_token, verify_password
 from app.db.models import User
 from app.schemas.auth import AuthResponse, LoginRequest, ProfileResponse, SignupRequest
@@ -18,7 +19,12 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-def signup(payload: SignupRequest, db: Session = Depends(get_db)) -> AuthResponse:
+def signup(
+    request: Request,
+    payload: SignupRequest,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    check_rate_limit(request, scope="auth_signup", limit=30, window_seconds=60.0)
     email = payload.email.lower()
     existing = db.scalar(select(User).where(User.email == email))
     if existing is not None:
@@ -56,7 +62,12 @@ def signup(payload: SignupRequest, db: Session = Depends(get_db)) -> AuthRespons
 
 
 @router.post("/login", response_model=AuthResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)) -> AuthResponse:
+def login(
+    request: Request,
+    payload: LoginRequest,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    check_rate_limit(request, scope="auth_login", limit=10, window_seconds=60.0)
     email = payload.email.lower()
     user = db.scalar(select(User).where(User.email == email))
     if user is None or not verify_password(payload.password, user.password_hash):

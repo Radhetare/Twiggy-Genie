@@ -6,12 +6,13 @@ import hmac
 import secrets
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.core.config import settings
 from app.core.constants import CITY_CENTROIDS
+from app.core.rate_limit import check_rate_limit
 from app.core.security import create_access_token, hash_password
 from app.db.models import User
 from app.schemas.auth import EvalTokenRequest, EvalTokenResponse
@@ -21,10 +22,12 @@ router = APIRouter(prefix="/eval", tags=["eval"])
 
 @router.post("/token", response_model=EvalTokenResponse)
 def issue_eval_token(
+    request: Request,
     payload: EvalTokenRequest,
     x_eval_api_key: str | None = Header(default=None, alias="X-Eval-Api-Key"),
     db: Session = Depends(get_db),
 ) -> EvalTokenResponse:
+    check_rate_limit(request, scope="eval_token", limit=15, window_seconds=60.0)
     expected_key = (settings.eval_api_key or "").strip()
     if expected_key:
         if not x_eval_api_key or not hmac.compare_digest(x_eval_api_key.strip(), expected_key):
