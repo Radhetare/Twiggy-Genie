@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import bearer_scheme, get_current_user, get_db
+from app.api.deps import AUTH_COOKIE_NAME, bearer_scheme, get_current_user, get_db
+from app.core.config import settings
 from app.core.constants import CITY_CENTROIDS
 from app.core.rate_limit import check_rate_limit
 from app.core.security import create_access_token, hash_password, revoke_token, verify_password
@@ -18,9 +19,22 @@ from app.schemas.auth import AuthResponse, LoginRequest, ProfileResponse, Signup
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
+def _set_auth_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        max_age=settings.jwt_expire_minutes * 60,
+        path="/",
+    )
+
+
 @router.post("/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 def signup(
     request: Request,
+    response: Response,
     payload: SignupRequest,
     db: Session = Depends(get_db),
 ) -> AuthResponse:
@@ -58,12 +72,14 @@ def signup(
     db.refresh(user)
 
     token = create_access_token(user.id, is_eval_user=False)
+    _set_auth_cookie(response, token)
     return AuthResponse(token=token, user=ProfileResponse.model_validate(user))
 
 
 @router.post("/login", response_model=AuthResponse)
 def login(
     request: Request,
+    response: Response,
     payload: LoginRequest,
     db: Session = Depends(get_db),
 ) -> AuthResponse:
@@ -77,6 +93,7 @@ def login(
         )
 
     token = create_access_token(user.id, is_eval_user=user.is_eval_user)
+    _set_auth_cookie(response, token)
     return AuthResponse(token=token, user=ProfileResponse.model_validate(user))
 
 
@@ -87,8 +104,14 @@ def me(current_user: User = Depends(get_current_user)) -> ProfileResponse:
 
 @router.post("/logout")
 def logout(
+    request: Request,
+    response: Response,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> dict[str, bool]:
     if credentials is not None and credentials.scheme.lower() == "bearer":
         revoke_token(credentials.credentials)
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+    if cookie_token:
+        revoke_token(cookie_token)
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
     return {"logged_out": True}

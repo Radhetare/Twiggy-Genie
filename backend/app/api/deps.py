@@ -46,16 +46,31 @@ def get_user_from_token(db: Session, token: str) -> User:
     return user
 
 
+AUTH_COOKIE_NAME = "tg_access_token"
+
+
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing bearer token",
-        )
-    return get_user_from_token(db, credentials.credentials)
+    auth_header = request.headers.get("authorization")
+    if auth_header is not None:
+        if credentials is None or credentials.scheme.lower() != "bearer":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authorization scheme",
+            )
+        return get_user_from_token(db, credentials.credentials)
+
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+    if cookie_token:
+        return get_user_from_token(db, cookie_token)
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing bearer token",
+    )
 
 
 def get_optional_current_user(
@@ -64,11 +79,16 @@ def get_optional_current_user(
     db: Session = Depends(get_db),
 ) -> User | None:
     auth_header = request.headers.get("authorization")
-    if auth_header is None:
-        return None
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authorization scheme",
-        )
-    return get_user_from_token(db, credentials.credentials)
+    if auth_header is not None:
+        if credentials is None or credentials.scheme.lower() != "bearer":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authorization scheme",
+            )
+        return get_user_from_token(db, credentials.credentials)
+
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+    if cookie_token:
+        return get_user_from_token(db, cookie_token)
+
+    return None

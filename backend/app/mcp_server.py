@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
 from app.api.deps import get_user_from_token
+from app.core.config import settings
 from app.db.models import User
 from app.db.session import SessionLocal
 from app.services import cart as cart_service
@@ -338,7 +339,8 @@ class _DynamicMCPApp:
             stateless_http=True,
             json_response=True,
             transport_security=TransportSecuritySettings(
-                enable_dns_rebinding_protection=False
+                enable_dns_rebinding_protection=settings.mcp_enable_dns_rebinding_protection,
+                allowed_hosts=settings.mcp_allowed_host_list,
             ),
         )
         return self._app

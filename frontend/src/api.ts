@@ -42,7 +42,11 @@ async function request<T>(
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const resp = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const resp = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+    credentials: "include",
+  });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(formatApiError(data, resp.status));
@@ -153,9 +157,10 @@ export async function streamChat(
 ): Promise<void> {
   const resp = await fetch(`${API_BASE}/api/chat`, {
     method: "POST",
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({ message, session_id: sessionId }),
   });

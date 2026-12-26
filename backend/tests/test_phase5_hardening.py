@@ -350,3 +350,34 @@ def test_security_audit_tier2_rate_limit_eval_chat_and_simulator_gate(
     hdrs = _signup_headers(client, "sim_gate@example.com", diet="nonveg")
     adv = client.post("/api/orders/some-order-id/advance", headers=hdrs)
     assert adv.status_code == 403
+
+
+def test_security_audit_tier3_httponly_cookie_and_compose(client: TestClient, seeded_db: Session) -> None:
+    # 1. Signup sets HttpOnly SameSite=lax cookie; /api/auth/me works with cookie alone
+    resp = client.post(
+        "/api/auth/signup",
+        json={
+            "email": "cookie_user@example.com",
+            "password": "strong-password-123",
+            "city": "Bengaluru",
+            "diet": "veg",
+            "default_budget": 500,
+        },
+    )
+    assert resp.status_code == 201
+    set_cookie = resp.headers.get("set-cookie", "").lower()
+    assert "tg_access_token=" in set_cookie
+    assert "httponly" in set_cookie
+    assert "samesite=lax" in set_cookie
+
+    assert client.get("/api/auth/me").status_code == 200
+
+    # 2. Logout revokes cookie token and deletes cookie
+    lo = client.post("/api/auth/logout")
+    assert lo.status_code == 200
+    assert client.get("/api/auth/me").status_code == 401
+
+    # 3. docker-compose.yml has no hardcoded weak default DB password
+    compose_text = (BACKEND_DIR.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "twiggy_dev_pw" not in compose_text
+    assert "POSTGRES_PASSWORD:?" in compose_text
