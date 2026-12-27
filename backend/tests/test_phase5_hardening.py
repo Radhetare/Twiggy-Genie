@@ -40,7 +40,7 @@ def _signup_headers(
         "/api/auth/signup",
         json={
             "email": email,
-            "password": "strong-password-123",
+            "password": "StrongPass1!",
             "city": city,
             "diet": diet,
             "allergens": allergens or [],
@@ -358,7 +358,7 @@ def test_security_audit_tier3_httponly_cookie_and_compose(client: TestClient, se
         "/api/auth/signup",
         json={
             "email": "cookie_user@example.com",
-            "password": "strong-password-123",
+            "password": "StrongPass1!",
             "city": "Bengaluru",
             "diet": "veg",
             "default_budget": 500,

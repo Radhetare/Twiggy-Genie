@@ -33,7 +33,7 @@ def _signup_headers(
         "/api/auth/signup",
         json={
             "email": email,
-            "password": "strong-password-123",
+            "password": "StrongPass1!",
             "city": city,
             "diet": diet,
             "allergens": allergens or [],
@@ -329,14 +329,14 @@ def test_coderabbit_review_regression_fixes(client: TestClient, seeded_db: Sessi
     assert (
         client.post(
             "/api/auth/signup",
-            json={"email": "longaddr@example.com", "password": "password123", "address": "x" * 256},
+            json={"email": "longaddr@example.com", "password": "StrongPass1!", "address": "x" * 256},
         ).status_code
         == 422
     )
     assert (
         client.post(
             "/api/auth/signup",
-            json={"email": "bigbudget@example.com", "password": "password123", "default_budget": 2_147_483_648},
+            json={"email": "bigbudget@example.com", "password": "StrongPass1!", "default_budget": 2_147_483_648},
         ).status_code
         == 422
     )

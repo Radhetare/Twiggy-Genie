@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
@@ -23,7 +24,7 @@ def _validate_finite_coord(value: float | None) -> float | None:
 
 class SignupRequest(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
     city: str = "Bengaluru"
     address: str = Field(default="", max_length=MAX_ADDRESS_LENGTH)
     lat: float | None = None
@@ -39,9 +40,20 @@ class SignupRequest(BaseModel):
 
     @field_validator("password")
     @classmethod
-    def _validate_password_bytes(cls, value: str) -> str:
+    def _validate_password_policy(cls, value: str) -> str:
         if len(value.encode("utf-8")) > MAX_BCRYPT_PASSWORD_BYTES:
             raise ValueError(f"Password must not exceed {MAX_BCRYPT_PASSWORD_BYTES} UTF-8 bytes")
+        missing: list[str] = []
+        if not re.search(r"[a-z]", value):
+            missing.append("one lowercase letter")
+        if not re.search(r"[A-Z]", value):
+            missing.append("one uppercase letter")
+        if not re.search(r"\d", value):
+            missing.append("one number")
+        if not re.search(r"[^A-Za-z0-9]", value):
+            missing.append("one special character")
+        if missing:
+            raise ValueError(f"Password must include at least {', '.join(missing)}")
         return value
 
     @field_validator("city")

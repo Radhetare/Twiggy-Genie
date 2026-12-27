@@ -50,7 +50,7 @@ def test_signup_login_duplicate_and_auth_guards(client: TestClient) -> None:
         "/api/auth/signup",
         json={
             "email": "alice@example.com",
-            "password": "strong-password-123",
+            "password": "StrongPass1!",
             "city": "bengaluru",
             "diet": "veg",
             "allergens": ["Peanut", "peanut", " DAIRY "],
@@ -72,7 +72,7 @@ def test_signup_login_duplicate_and_auth_guards(client: TestClient) -> None:
     # Duplicate email -> 409
     dup_resp = client.post(
         "/api/auth/signup",
-        json={"email": "ALICE@example.com", "password": "strong-password-123"},
+        json={"email": "ALICE@example.com", "password": "StrongPass1!"},
     )
     assert dup_resp.status_code == 409
 
@@ -86,7 +86,7 @@ def test_signup_login_duplicate_and_auth_guards(client: TestClient) -> None:
     # Valid login
     ok_login = client.post(
         "/api/auth/login",
-        json={"email": "alice@example.com", "password": "strong-password-123"},
+        json={"email": "alice@example.com", "password": "StrongPass1!"},
     )
     assert ok_login.status_code == 200
     assert ok_login.json()["user"]["email"] == "alice@example.com"
@@ -105,7 +105,7 @@ def test_signup_login_duplicate_and_auth_guards(client: TestClient) -> None:
 def test_profile_update_and_validation(client: TestClient) -> None:
     signup = client.post(
         "/api/auth/signup",
-        json={"email": "bob@example.com", "password": "password123", "city": "Mumbai"},
+        json={"email": "bob@example.com", "password": "StrongPass1!", "city": "Mumbai"},
     )
     token = signup.json()["token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -130,7 +130,10 @@ def test_profile_update_and_validation(client: TestClient) -> None:
     assert bad_city.status_code == 422
 
 
-def test_eval_token_contract_and_isolation(client: TestClient) -> None:
+def test_eval_token_contract_and_isolation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "eval_api_key", None)
     resp_1 = client.post(
         "/api/eval/token",
         json={"diet": "eggetarian", "allergens": ["Peanut"], "city": "hyderabad", "budget": 500},
@@ -207,7 +210,7 @@ def test_concurrent_duplicate_signup_returns_409(client: TestClient, db_session:
     ):
         resp = client.post(
             "/api/auth/signup",
-            json={"email": "race@example.com", "password": "password123", "city": "Bengaluru"},
+            json={"email": "race@example.com", "password": "StrongPass1!", "city": "Bengaluru"},
         )
     assert resp.status_code == 409
     assert resp.json()["detail"] == "An account with this email already exists"
@@ -217,14 +220,14 @@ def test_signup_password_72_utf8_byte_limit(client: TestClient) -> None:
     # Exactly 72 UTF-8 bytes must succeed.
     ok_resp = client.post(
         "/api/auth/signup",
-        json={"email": "exact72@example.com", "password": "a" * 72, "city": "Bengaluru"},
+        json={"email": "exact72@example.com", "password": "Aa1!" + "a" * 68, "city": "Bengaluru"},
     )
     assert ok_resp.status_code == 201
 
     # 73 ASCII bytes -> 422.
     too_long_ascii = client.post(
         "/api/auth/signup",
-        json={"email": "ascii73@example.com", "password": "a" * 73, "city": "Bengaluru"},
+        json={"email": "ascii73@example.com", "password": "Aa1!" + "a" * 69, "city": "Bengaluru"},
     )
     assert too_long_ascii.status_code == 422
 
@@ -236,12 +239,28 @@ def test_signup_password_72_utf8_byte_limit(client: TestClient) -> None:
     assert too_long_utf8.status_code == 422
 
 
+def test_signup_password_policy_rules(client: TestClient) -> None:
+    weak_passwords = [
+        "Short1!",       # < 8 chars
+        "alllower1!",    # no uppercase
+        "ALLUPPER1!",    # no lowercase
+        "NoDigitsHere!", # no digit
+        "NoSpecial123",  # no special char
+    ]
+    for idx, pw in enumerate(weak_passwords):
+        resp = client.post(
+            "/api/auth/signup",
+            json={"email": f"weak{idx}@example.com", "password": pw, "city": "Bengaluru"},
+        )
+        assert resp.status_code == 422, f"Expected 422 for {pw!r}, got {resp.status_code}"
+
+
 def test_profile_patch_null_and_empty_list_rules(client: TestClient) -> None:
     signup = client.post(
         "/api/auth/signup",
         json={
             "email": "nullcheck@example.com",
-            "password": "password123",
+            "password": "StrongPass1!",
             "city": "Mumbai",
             "diet": "veg",
             "allergens": ["peanut"],

@@ -40,7 +40,7 @@ def _signup_token(
         "/api/auth/signup",
         json={
             "email": email,
-            "password": "strong-password-123",
+            "password": "StrongPass1!",
             "city": city,
             "diet": diet,
             "allergens": allergens or [],

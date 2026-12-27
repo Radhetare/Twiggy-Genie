@@ -407,6 +407,21 @@ select {
   margin-bottom: 10px;
 }
 
+.pw-rules {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 10px;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.pw-rules li.ok {
+  color: var(--green);
+}
+
 .muted {
   color: var(--muted);
   font-size: 0.82rem;

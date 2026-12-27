@@ -21,6 +21,14 @@ const SUGGESTIONS = [
   "View my cart and preview order",
 ];
 
+const PASSWORD_RULES: { label: string; test: (v: string) => boolean }[] = [
+  { label: "8+ characters", test: (v) => v.length >= 8 },
+  { label: "1 uppercase letter (A-Z)", test: (v) => /[A-Z]/.test(v) },
+  { label: "1 lowercase letter (a-z)", test: (v) => /[a-z]/.test(v) },
+  { label: "1 number (0-9)", test: (v) => /\d/.test(v) },
+  { label: "1 special character (!@#$…)", test: (v) => /[^A-Za-z0-9]/.test(v) },
+];
+
 const EMPTY_CART: Cart = {
   restaurant_id: null,
   restaurant_name: null,
@@ -342,6 +350,7 @@ export default function App() {
   }
 
   if (!token || !user) {
+    const passwordValid = PASSWORD_RULES.every((r) => r.test(password));
     return (
       <div className="auth-wrap">
         <form className="auth-card" onSubmit={handleAuth}>
@@ -377,14 +386,26 @@ export default function App() {
             />
           </div>
           <div className="field">
-            <label>Password{authMode === "signup" ? " (min 6 characters)" : ""}</label>
+            <label>Password{authMode === "signup" ? " (min 8 characters)" : ""}</label>
             <input
               type="password"
               required
-              minLength={authMode === "signup" ? 6 : 1}
+              minLength={authMode === "signup" ? 8 : 1}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
             />
+            {authMode === "signup" && (
+              <ul className="pw-rules">
+                {PASSWORD_RULES.map((rule) => {
+                  const ok = rule.test(password);
+                  return (
+                    <li key={rule.label} className={ok ? "ok" : ""}>
+                      {ok ? "✓" : "○"} {rule.label}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
           {authMode === "signup" && (
             <>
@@ -426,7 +447,12 @@ export default function App() {
               </div>
             </>
           )}
-          <button className="btn btn-primary" style={{ width: "100%" }} type="submit">
+          <button
+            className="btn btn-primary"
+            style={{ width: "100%" }}
+            type="submit"
+            disabled={authMode === "signup" && !passwordValid}
+          >
             {authMode === "login" ? "Sign In" : "Create Account"}
           </button>
         </form>

@@ -35,7 +35,7 @@ def _signup_headers(client: TestClient, email: str, *, diet: str = "nonveg") -> 
         "/api/auth/signup",
         json={
             "email": email,
-            "password": "strong-password-123",
+            "password": "StrongPass1!",
             "city": "Bengaluru",
             "diet": diet,
             "default_budget": 5000,
