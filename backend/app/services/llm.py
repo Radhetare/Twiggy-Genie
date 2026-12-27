@@ -25,8 +25,8 @@ _PLACEHOLDER_KEYS = frozenset(
     }
 )
 
-LLM_TIMEOUT_SECONDS = 12.0
-PROVIDER_COOLDOWN_SECONDS = 60.0
+LLM_TIMEOUT_SECONDS = 20.0
+PROVIDER_COOLDOWN_SECONDS = 20.0
 
 _provider_cooldown_until: dict[str, float] = {}
 

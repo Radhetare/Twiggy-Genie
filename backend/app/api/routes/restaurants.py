@@ -5,10 +5,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db, get_optional_current_user
+from app.api.deps import get_current_user, get_db, get_optional_current_user
 from app.db.models import User
 from app.schemas.commerce import MenuResponse, RestaurantResponse
 from app.services.catalog import get_restaurant_menu, search_restaurants
+from app.services.context_suggestions import suggest_dishes_for_context
 
 router = APIRouter(prefix="/restaurants", tags=["restaurants"])
 
@@ -49,3 +50,14 @@ def get_menu(
     db: Session = Depends(get_db),
 ) -> MenuResponse:
     return get_restaurant_menu(db, restaurant_id, user=current_user)
+
+
+suggestions_router = APIRouter(tags=["suggestions"])
+
+
+@suggestions_router.get("/suggestions")
+def get_context_suggestions(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return suggest_dishes_for_context(db, current_user)

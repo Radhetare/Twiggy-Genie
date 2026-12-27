@@ -1,6 +1,7 @@
 import type {
   Cart,
   ChatSessionSummary,
+  ContextSuggestions,
   DietType,
   Order,
   OrderPreview,
@@ -141,6 +142,9 @@ export const api = {
 
   getChatMessages: (token: string, sessionId: string) =>
     request<StoredChatMessage[]>(`/api/chat/${sessionId}/messages`, token),
+
+  getSuggestions: (token: string) =>
+    request<ContextSuggestions>("/api/suggestions", token),
 };
 
 export interface StreamHandlers {

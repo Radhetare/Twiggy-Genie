@@ -415,3 +415,41 @@ def test_search_dishes_enforces_rules_across_all_cities(client: TestClient, seed
             assert row["spice_level"] <= 3
             assert "peanut" not in [a.lower() for a in row["allergens"]]
             assert "dairy" not in [a.lower() for a in row["allergens"]]
+
+
+def test_plan_a_context_suggestions_and_plan_b_hinglish(
+    client: TestClient, seeded_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+    from unittest.mock import patch
+    from app.services import context_suggestions as ctx_mod
+    from app.services.allergen_guard import detect_hinglish_hints
+
+    # Plan A: weather classification, time buckets, and safe diet/allergen filtering
+    ctx_mod.reset_weather_cache()
+    assert ctx_mod.get_time_bucket(datetime(2026, 12, 27, 8, 0, tzinfo=ctx_mod.IST)) == "breakfast"
+    assert ctx_mod.get_time_bucket(datetime(2026, 12, 27, 13, 0, tzinfo=ctx_mod.IST)) == "lunch"
+    assert ctx_mod.get_time_bucket(datetime(2026, 12, 27, 20, 0, tzinfo=ctx_mod.IST)) == "dinner"
+
+    hdrs = _signup_headers(client, "ctx_user@example.com", city="Bengaluru", diet="veg", allergens=["peanut"])
+    with patch.object(
+        ctx_mod,
+        "fetch_weather",
+        return_value={"temp_c": 23.0, "weather_code": 61, "condition": "rainy", "source": "mock"},
+    ):
+        resp = client.get("/api/suggestions", headers=hdrs)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["weather"]["condition"] == "rainy"
+    assert len(body["dishes"]) > 0
+    for d in body["dishes"]:
+        assert d["veg_type"] == "veg"
+        assert "peanut" not in [a.lower() for a in d["allergens"]]
+
+    # Plan B: Hinglish intent hints
+    hints = detect_hinglish_hints("bina pyaaz lehsun kuch teekha jaldi sasta lao")
+    assert hints["min_spice"] == 3
+    assert hints["max_prep_minutes"] == 15
+    assert hints["budget_conscious"] is True
+    assert hints["diet_hint"] == "jain"
+    assert hints["reply_in_hinglish"] is True
