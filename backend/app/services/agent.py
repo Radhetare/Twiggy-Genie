@@ -1,4 +1,4 @@
-"""Genie tool-calling agent runtime with SSE streaming and per-user session memory."""
+"""Genie tool-calling agent runtime with SSE streaming and PostgreSQL chat persistence."""
 
 from __future__ import annotations
 
@@ -7,12 +7,15 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from collections import Counter
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.db.models import User
+from app.db.models import ChatMessage, ChatSession, Order, OrderItem, Restaurant, User
 from app.db.session import SessionLocal
 from app.services import cart as cart_service
 from app.services import catalog as catalog_service
@@ -25,66 +28,235 @@ logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 30
 MAX_TOOL_ITERATIONS = 8
-MAX_SESSIONS_PER_USER = 5
-SESSION_TTL_SECONDS = 1800.0
-
-# In-memory conversation store keyed by (user_id, session_id).
-_sessions: dict[tuple[str, str], list[dict[str, Any]]] = {}
-_session_last_used: dict[tuple[str, str], float] = {}
-_session_allergens: dict[tuple[str, str], set[str]] = {}
-
-
-def _prune_and_cap_sessions(user_id: str) -> None:
-    now = time.monotonic()
-    expired = [k for k, ts in _session_last_used.items() if now - ts >= SESSION_TTL_SECONDS]
-    for key in expired:
-        _sessions.pop(key, None)
-        _session_last_used.pop(key, None)
-        _session_allergens.pop(key, None)
-    user_keys = sorted(
-        (k for k in _session_last_used if k[0] == user_id),
-        key=lambda k: _session_last_used[k],
-    )
-    while len(user_keys) > MAX_SESSIONS_PER_USER:
-        oldest = user_keys.pop(0)
-        _sessions.pop(oldest, None)
-        _session_last_used.pop(oldest, None)
-        _session_allergens.pop(oldest, None)
-
-# Overridable in tests so agent tool calls share the isolated test DB engine.
-_session_factory: Callable[[], Session] = SessionLocal
+MAX_SESSIONS_PER_USER = 20
 
 _GREETING_RE = re.compile(
     r"^\s*(hi+|hello+|hey+|helo+|hii+|namaste|good\s+(morning|afternoon|evening)|yo)\s*[!?.]*\s*$",
     re.IGNORECASE,
 )
 
+# Overridable in tests so agent tool calls share the isolated test DB engine.
+_session_factory: Callable[[], Session] = SessionLocal
+
+CART_AFFECTING_TOOLS = frozenset(
+    {"add_to_cart", "remove_from_cart", "swap_cart_item", "clear_cart", "place_order"}
+)
+
+_ADDRESS_INTENT_RE = re.compile(
+    r"\b(address|deliver\s+to|drop\s+at|send\s+to|house|flat|apt|street|road|sector|pincode|pin\s+code)\b",
+    re.IGNORECASE,
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
-def get_session_history(user_id: str, session_id: str) -> list[dict[str, Any]]:
-    key = (user_id, session_id)
-    _session_last_used[key] = time.monotonic()
-    _prune_and_cap_sessions(user_id)
-    return _sessions.setdefault(key, [])
+def _make_title(first_message: str) -> str:
+    cleaned = " ".join(first_message.strip().split())
+    if not cleaned:
+        return "New chat"
+    return cleaned[:77] + "..." if len(cleaned) > 80 else cleaned
+
+
+def _get_or_create_session(session: Session, user_id: str, session_id: str, first_message: str) -> ChatSession:
+    chat = session.get(ChatSession, session_id)
+    if chat is not None:
+        if chat.user_id != user_id:
+            # Never allow hijacking another user's session ID.
+            raise GuardrailViolationError(
+                code="SESSION_FORBIDDEN",
+                message="You do not have access to this chat session.",
+                status_code=403,
+            )
+        return chat
+
+    chat = ChatSession(
+        id=session_id,
+        user_id=user_id,
+        title=_make_title(first_message),
+        extra_allergens=[],
+        created_at=_utcnow(),
+        updated_at=_utcnow(),
+    )
+    session.add(chat)
+    session.flush()
+
+    # Cap at MAX_SESSIONS_PER_USER by pruning oldest sessions.
+    user_sessions = list(
+        session.scalars(
+            select(ChatSession)
+            .where(ChatSession.user_id == user_id)
+            .order_by(ChatSession.updated_at.asc(), ChatSession.created_at.asc())
+        ).all()
+    )
+    while len(user_sessions) > MAX_SESSIONS_PER_USER:
+        oldest = user_sessions.pop(0)
+        session.delete(oldest)
+
+    session.commit()
+    session.refresh(chat)
+    return chat
+
+
+def _append_message(
+    session: Session,
+    chat: ChatSession,
+    *,
+    role: str,
+    content: str = "",
+    tool_calls: list[dict[str, Any]] | None = None,
+    tool_call_id: str | None = None,
+    tool_name: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+) -> None:
+    msg = ChatMessage(
+        session_id=chat.id,
+        role=role,
+        content=content,
+        tool_calls=tool_calls,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        provider=provider,
+        model=model,
+        created_at=_utcnow(),
+    )
+    chat.updated_at = _utcnow()
+    session.add(msg)
+    session.commit()
+
+
+def _load_llm_history(session: Session, session_id: str) -> list[dict[str, Any]]:
+    rows = list(
+        session.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session_id)
+            .order_by(ChatMessage.id.asc())
+        ).all()
+    )
+    msgs: list[dict[str, Any]] = []
+    for row in rows:
+        if row.role == "user":
+            msgs.append({"role": "user", "content": row.content})
+        elif row.role == "assistant":
+            entry: dict[str, Any] = {"role": "assistant", "content": row.content}
+            if row.tool_calls:
+                entry["tool_calls"] = row.tool_calls
+            msgs.append(entry)
+        elif row.role == "tool":
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": row.tool_call_id or "call_0",
+                    "name": row.tool_name or "",
+                    "content": row.content,
+                }
+            )
+    if len(msgs) > MAX_HISTORY_MESSAGES:
+        msgs = msgs[-MAX_HISTORY_MESSAGES:]
+        while msgs and msgs[0].get("role") != "user":
+            msgs.pop(0)
+    return msgs
+
+
+def list_user_sessions(session: Session, user_id: str) -> list[dict[str, Any]]:
+    rows = session.execute(
+        select(
+            ChatSession,
+            func.count(ChatMessage.id).label("msg_count"),
+        )
+        .outerjoin(
+            ChatMessage,
+            (ChatMessage.session_id == ChatSession.id) & (ChatMessage.role.in_(["user", "assistant"])),
+        )
+        .where(ChatSession.user_id == user_id)
+        .group_by(ChatSession.id)
+        .order_by(ChatSession.updated_at.desc())
+    ).all()
+    return [
+        {
+            "id": chat.id,
+            "title": chat.title,
+            "message_count": int(msg_count or 0),
+            "created_at": chat.created_at.isoformat(),
+            "updated_at": chat.updated_at.isoformat(),
+        }
+        for chat, msg_count in rows
+    ]
+
+
+def get_user_session_messages(
+    session: Session, user_id: str, session_id: str
+) -> list[dict[str, Any]] | None:
+    chat = session.get(ChatSession, session_id)
+    if chat is None or chat.user_id != user_id:
+        return None
+    rows = list(
+        session.scalars(
+            select(ChatMessage)
+            .where(
+                ChatMessage.session_id == session_id,
+                ChatMessage.role.in_(["user", "assistant"]),
+            )
+            .order_by(ChatMessage.id.asc())
+        ).all()
+    )
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        # Skip internal tool-only assistant frames (empty content + tool_calls).
+        if row.role == "assistant" and not (row.content or "").strip():
+            continue
+        out.append(
+            {
+                "id": str(row.id),
+                "role": row.role,
+                "content": row.content,
+                "provider": f"{row.provider} · {row.model}" if row.provider and row.model else row.provider,
+                "created_at": row.created_at.isoformat(),
+            }
+        )
+    return out
 
 
 def clear_session_history(user_id: str, session_id: str) -> bool:
-    key = (user_id, session_id)
-    _session_last_used.pop(key, None)
-    _session_allergens.pop(key, None)
-    return _sessions.pop(key, None) is not None
+    session = _session_factory()
+    try:
+        chat = session.get(ChatSession, session_id)
+        if chat is None or chat.user_id != user_id:
+            return False
+        session.delete(chat)
+        session.commit()
+        return True
+    finally:
+        session.close()
 
 
-def _trim_history(history: list[dict[str, Any]]) -> None:
-    if len(history) <= MAX_HISTORY_MESSAGES:
-        return
-    del history[:-MAX_HISTORY_MESSAGES]
-    # Never leave orphan tool/assistant messages at the start of history.
-    while history and history[0].get("role") != "user":
-        history.pop(0)
+def _build_preference_memory(session: Session, user_id: str) -> str:
+    """Summarize the user's most-ordered dishes/restaurants from past non-cancelled orders (G2)."""
+    rows = session.execute(
+        select(Restaurant.name, OrderItem.dish_name, OrderItem.quantity)
+        .join(Order, Order.restaurant_id == Restaurant.id)
+        .join(OrderItem, OrderItem.order_id == Order.id)
+        .where(Order.user_id == user_id, Order.status != "CANCELLED")
+        .order_by(Order.created_at.desc())
+        .limit(30)
+    ).all()
+    if not rows:
+        return ""
+    rest_counts = Counter(r[0] for r in rows)
+    dish_counts = Counter(r[1] for r in rows)
+    top_rests = ", ".join(name for name, _ in rest_counts.most_common(3))
+    top_dishes = ", ".join(name for name, _ in dish_counts.most_common(3))
+    return (
+        f"\nPast order preference memory: favourite restaurants=[{top_rests}], "
+        f"frequently ordered dishes=[{top_dishes}]. "
+        "You may gently suggest 'your usual' when relevant, but always verify open/diet/allergen rules."
+    )
 
 
 def build_system_prompt(user: User) -> str:
@@ -107,7 +279,7 @@ def build_system_prompt(user: User) -> str:
         "ALLERGEN_VIOLATION, DIET_VIOLATION, DIFFERENT_RESTAURANT); explain it clearly and "
         "offer a safe alternative.\n"
         "6. Never claim a restaurant is safe for a user's diet or allergens based only on "
-        "search_restaurants — dish-level diet and allergen data only come from get_menu.\n"
+        "search_restaurants — dish-level diet and allergen data only come from get_menu or search_dishes.\n"
         "7. Keep restaurant lists scannable (show the top 8-10 best matches unless the user "
         "asks for all of them).\n"
         "8. Always invoke tools via native function calling — never write fake tool calls "
@@ -129,8 +301,9 @@ def execute_mcp_tool(
     arguments: dict[str, Any],
     *,
     extra_allergens: set[str] | None = None,
+    allow_address_override: bool = True,
 ) -> tuple[bool, Any]:
-    """Execute one of the 9 MCP tools using the shared Phase 2/3 service layer."""
+    """Execute one of the MCP tools using the shared service layer."""
     try:
         if tool_name == "search_dishes":
             return False, catalog_service.search_dishes(
@@ -159,6 +332,8 @@ def execute_mcp_tool(
                 min_rating=arguments.get("min_rating"),
                 max_eta_minutes=arguments.get("max_eta_minutes"),
                 is_open=arguments.get("is_open"),
+                respect_user_diet=True,
+                extra_allergens=extra_allergens,
             )
             return False, [
                 {**r.model_dump(mode="json"), "description_is_untrusted": True} for r in rows
@@ -194,6 +369,17 @@ def execute_mcp_tool(
                 session, user, dish_id=str(arguments.get("dish_id", ""))
             ).model_dump(mode="json")
 
+        if tool_name == "swap_cart_item":
+            raw_qty = arguments.get("quantity")
+            return False, cart_service.swap_cart_item(
+                session,
+                user,
+                old_dish_id=str(arguments.get("old_dish_id", "")),
+                new_dish_id=str(arguments.get("new_dish_id", "")),
+                quantity=int(raw_qty) if raw_qty is not None else None,
+                extra_allergens=extra_allergens,
+            ).model_dump(mode="json")
+
         if tool_name == "preview_order":
             return False, orders_service.preview_order(session, user).model_dump(mode="json")
 
@@ -203,11 +389,21 @@ def execute_mcp_tool(
             ).model_dump(mode="json")
 
         if tool_name == "place_order":
+            requested_address = arguments.get("delivery_address")
+            if requested_address and not allow_address_override:
+                return True, {
+                    "error": "ADDRESS_OVERRIDE_BLOCKED",
+                    "message": (
+                        "Delivery address can only be overridden when the user explicitly "
+                        "provides a new delivery address in their message."
+                    ),
+                    "details": {},
+                }
             return False, orders_service.place_order(
                 session,
                 user,
                 confirmation_id=str(arguments.get("confirmation_id", "")),
-                delivery_address=arguments.get("delivery_address"),
+                delivery_address=requested_address,
             ).model_dump(mode="json")
 
         if tool_name == "list_orders":
@@ -237,7 +433,7 @@ def execute_mcp_tool(
 
 
 def _compact_tool_result_for_history(tool_name: str, result: Any) -> Any:
-    """Keep tool outputs stored in LLM history compact to avoid token/413 limits."""
+    """Keep tool outputs stored in LLM history compact and free of untrusted descriptions."""
     if tool_name == "search_restaurants" and isinstance(result, list):
         return [
             {
@@ -291,9 +487,6 @@ def _summarize_result(result: Any) -> Any:
     return result
 
 
-CART_AFFECTING_TOOLS = frozenset({"add_to_cart", "remove_from_cart", "clear_cart", "place_order"})
-
-
 async def run_agent_stream(
     user_id: str,
     message: str,
@@ -308,16 +501,36 @@ async def run_agent_stream(
         if user is None:
             yield _sse("error", {"message": "Authenticated user not found."})
             return
-        system_prompt = build_system_prompt(user)
+        try:
+            chat = _get_or_create_session(session, user_id, sid, message)
+        except GuardrailViolationError as exc:
+            yield _sse("error", {"message": exc.message})
+            return
+
+        detected_allergens = detect_allergen_keywords(message)
+        stored_extra = set(chat.extra_allergens or [])
+        if detected_allergens:
+            stored_extra.update(detected_allergens)
+            chat.extra_allergens = sorted(stored_extra)
+            session.commit()
+
+        active_extra_allergens = set(stored_extra)
+        system_prompt = build_system_prompt(user) + _build_preference_memory(session, user_id)
+        if active_extra_allergens:
+            system_prompt += (
+                f"\nIn-message allergen restriction detected: [{', '.join(sorted(active_extra_allergens))}]. "
+                "Do NOT recommend or add dishes containing these allergens (hard-blocked in code). "
+                "Remind the user to confirm cross-contamination risks directly with the restaurant."
+            )
+
         user_city = user.city
         user_diet = user.diet
         user_budget = user.default_budget
+
+        _append_message(session, chat, role="user", content=message)
+        history = _load_llm_history(session, sid)
     finally:
         session.close()
-
-    history = get_session_history(user_id, sid)
-    history.append({"role": "user", "content": message})
-    _trim_history(history)
 
     # Instant greeting fast-path (0 LLM latency, $0 cost).
     if _GREETING_RE.match(message):
@@ -326,23 +539,23 @@ async def run_agent_stream(
             f"({user_diet}, default budget ₹{user_budget}). "
             "Ask for restaurants, a dish, your cart, or past orders!"
         )
-        history.append({"role": "assistant", "content": greeting})
-        _trim_history(history)
+        db_g = _session_factory()
+        try:
+            chat_g = db_g.get(ChatSession, sid)
+            if chat_g is not None:
+                _append_message(
+                    db_g,
+                    chat_g,
+                    role="assistant",
+                    content=greeting,
+                    provider="fast-path",
+                    model="local",
+                )
+        finally:
+            db_g.close()
         yield _sse("delta", {"text": greeting})
         yield _sse("done", {"session_id": sid, "provider": "fast-path", "model": "local"})
         return
-
-    detected_allergens = detect_allergen_keywords(message)
-    session_key = (user_id, sid)
-    if detected_allergens:
-        _session_allergens.setdefault(session_key, set()).update(detected_allergens)
-    active_extra_allergens = _session_allergens.get(session_key, set())
-    if active_extra_allergens:
-        system_prompt += (
-            f"\nIn-message allergen restriction detected: [{', '.join(sorted(active_extra_allergens))}]. "
-            "Do NOT recommend or add dishes containing these allergens (hard-blocked in code). "
-            "Remind the user to confirm cross-contamination risks directly with the restaurant."
-        )
 
     last_provider = "none"
     last_model = "none"
@@ -350,6 +563,16 @@ async def run_agent_stream(
     tool_calls_count = 0
     seen_calls_in_turn: set[tuple[str, str]] = set()
     previewed_this_turn = False
+    allow_addr_override = bool(_ADDRESS_INTENT_RE.search(message))
+
+    def _persist_msg(**kwargs: Any) -> None:
+        db_m = _session_factory()
+        try:
+            chat_m = db_m.get(ChatSession, sid)
+            if chat_m is not None:
+                _append_message(db_m, chat_m, **kwargs)
+        finally:
+            db_m.close()
 
     try:
         for _ in range(MAX_TOOL_ITERATIONS):
@@ -359,8 +582,12 @@ async def run_agent_stream(
 
             if not llm_resp.tool_calls:
                 final_text = llm_resp.text or "Done."
-                history.append({"role": "assistant", "content": final_text})
-                _trim_history(history)
+                _persist_msg(
+                    role="assistant",
+                    content=final_text,
+                    provider=last_provider,
+                    model=last_model,
+                )
                 latency_ms = round((time.perf_counter() - turn_start) * 1000.0, 1)
                 logger.info(
                     "chat_turn provider=%s model=%s latency_ms=%.1f tool_calls=%d",
@@ -377,24 +604,32 @@ async def run_agent_stream(
                 )
                 return
 
+            tool_calls_payload = [
+                {
+                    "id": tc.id,
+                    "name": tc.name,
+                    "arguments": tc.arguments,
+                    **(
+                        {"thought_signature": tc.thought_signature}
+                        if tc.thought_signature
+                        else {}
+                    ),
+                }
+                for tc in llm_resp.tool_calls
+            ]
             history.append(
                 {
                     "role": "assistant",
                     "content": llm_resp.text,
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "name": tc.name,
-                            "arguments": tc.arguments,
-                            **(
-                                {"thought_signature": tc.thought_signature}
-                                if tc.thought_signature
-                                else {}
-                            ),
-                        }
-                        for tc in llm_resp.tool_calls
-                    ],
+                    "tool_calls": tool_calls_payload,
                 }
+            )
+            _persist_msg(
+                role="assistant",
+                content=llm_resp.text,
+                tool_calls=tool_calls_payload,
+                provider=last_provider,
+                model=last_model,
             )
 
             for tc in llm_resp.tool_calls:
@@ -449,6 +684,7 @@ async def run_agent_stream(
                                 tc.name,
                                 tc.arguments,
                                 extra_allergens=active_extra_allergens,
+                                allow_address_override=allow_addr_override,
                             )
                             if tc.name == "preview_order" and not is_error:
                                 previewed_this_turn = True
@@ -469,18 +705,24 @@ async def run_agent_stream(
                         "result": _summarize_result(result),
                     },
                 )
+                compact_json = json.dumps(
+                    _compact_tool_result_for_history(tc.name, result),
+                    default=str,
+                )
                 history.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "name": tc.name,
-                        "content": json.dumps(
-                            _compact_tool_result_for_history(tc.name, result),
-                            default=str,
-                        ),
+                        "content": compact_json,
                     }
                 )
-            _trim_history(history)
+                _persist_msg(
+                    role="tool",
+                    tool_call_id=tc.id,
+                    tool_name=tc.name,
+                    content=compact_json,
+                )
 
         # Final tool-less pass so the user always gets a helpful summary instead of a dead-end error.
         try:
@@ -503,8 +745,12 @@ async def run_agent_stream(
             last_model = summary_resp.model
         except Exception:
             fallback_msg = "I couldn't find an exact match for that right now. Would you like to try a different cuisine or city?"
-        history.append({"role": "assistant", "content": fallback_msg})
-        _trim_history(history)
+        _persist_msg(
+            role="assistant",
+            content=fallback_msg,
+            provider=last_provider,
+            model=last_model,
+        )
         yield _sse("delta", {"text": fallback_msg})
         yield _sse("done", {"session_id": sid, "provider": last_provider, "model": last_model})
     except LLMUnavailableError as exc:

@@ -22,6 +22,8 @@ def list_restaurants(
     min_rating: float | None = Query(default=None, ge=0.0, le=5.0),
     max_eta_minutes: int | None = Query(default=None, ge=1),
     is_open: bool | None = Query(default=None),
+    veg: bool | None = Query(default=None),
+    respect_diet: bool = Query(default=False),
     current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ) -> list[RestaurantResponse]:
@@ -35,6 +37,8 @@ def list_restaurants(
         min_rating=min_rating,
         max_eta_minutes=max_eta_minutes,
         is_open=is_open,
+        veg=veg,
+        respect_user_diet=respect_diet,
     )
 
 

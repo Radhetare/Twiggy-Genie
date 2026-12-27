@@ -248,3 +248,108 @@ def clear_cart(session: Session, user: User) -> CartResponse:
     session.commit()
     session.refresh(cart)
     return serialize_cart(session, cart)
+
+
+def swap_cart_item(
+    session: Session,
+    user: User,
+    *,
+    old_dish_id: str,
+    new_dish_id: str,
+    quantity: int | None = None,
+    extra_allergens: list[str] | set[str] | None = None,
+) -> CartResponse:
+    """Atomically swap old_dish_id for new_dish_id after validating all guardrails first."""
+    cart = get_or_create_cart(session, user)
+    cart = session.execute(
+        select(Cart)
+        .where(Cart.id == cart.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+
+    old_item = session.scalar(
+        select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id == old_dish_id)
+    )
+    if old_item is None:
+        raise GuardrailViolationError(
+            code="CART_ITEM_NOT_FOUND",
+            message=f"Dish '{old_dish_id}' is not in your cart.",
+            status_code=404,
+            details={"dish_id": old_dish_id},
+        )
+
+    new_dish = session.get(Dish, new_dish_id)
+    if new_dish is None:
+        raise GuardrailViolationError(
+            code="DISH_NOT_FOUND",
+            message=f"Dish '{new_dish_id}' was not found.",
+            status_code=404,
+            details={"dish_id": new_dish_id},
+        )
+
+    new_restaurant = session.get(Restaurant, new_dish.restaurant_id)
+    if new_restaurant is None:
+        raise GuardrailViolationError(
+            code="RESTAURANT_NOT_FOUND",
+            message=f"Restaurant '{new_dish.restaurant_id}' was not found.",
+            status_code=404,
+            details={"restaurant_id": new_dish.restaurant_id},
+        )
+
+    # Validate replacement dish BEFORE deleting old item so cart stays intact on error.
+    ensure_restaurant_open(new_restaurant)
+    ensure_dish_allowed_for_user(new_dish, user, extra_allergens=extra_allergens)
+
+    other_items = list(
+        session.scalars(
+            select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id != old_dish_id)
+        ).all()
+    )
+    if other_items and cart.restaurant_id and cart.restaurant_id != new_restaurant.id:
+        raise GuardrailViolationError(
+            code="DIFFERENT_RESTAURANT",
+            message=(
+                f"Cannot swap to a dish from restaurant '{new_restaurant.id}' while other items "
+                f"from '{cart.restaurant_id}' remain in the cart."
+            ),
+            status_code=409,
+            details={
+                "current_restaurant_id": cart.restaurant_id,
+                "requested_restaurant_id": new_restaurant.id,
+            },
+        )
+
+    target_qty = int(quantity) if quantity is not None else int(old_item.quantity)
+    if target_qty < 1 or target_qty > MAX_ITEM_QUANTITY:
+        raise GuardrailViolationError(
+            code="QUANTITY_LIMIT_EXCEEDED",
+            message=f"Quantity must be between 1 and {MAX_ITEM_QUANTITY}.",
+            status_code=400,
+            details={"max_quantity": MAX_ITEM_QUANTITY},
+        )
+
+    session.delete(old_item)
+    session.flush()
+
+    existing_new = next((row for row in other_items if row.dish_id == new_dish.id), None)
+    if existing_new is not None:
+        merged = existing_new.quantity + target_qty
+        if merged > MAX_ITEM_QUANTITY:
+            session.rollback()
+            raise GuardrailViolationError(
+                code="QUANTITY_LIMIT_EXCEEDED",
+                message=f"Maximum quantity per dish is {MAX_ITEM_QUANTITY}.",
+                status_code=400,
+                details={"dish_id": new_dish.id, "max_quantity": MAX_ITEM_QUANTITY},
+            )
+        existing_new.quantity = merged
+    else:
+        session.add(CartItem(cart_id=cart.id, dish_id=new_dish.id, quantity=target_qty))
+
+    cart.restaurant_id = new_restaurant.id
+    cart.version += 1
+    cart.updated_at = _utcnow()
+    session.commit()
+    session.refresh(cart)
+    return serialize_cart(session, cart)

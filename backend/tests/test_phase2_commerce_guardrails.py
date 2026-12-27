@@ -398,3 +398,32 @@ def test_coderabbit_review_regression_fixes(client: TestClient, seeded_db: Sessi
     # 5. SQLite foreign_keys pragma is ON in test engine
     fk_enabled = seeded_db.execute(text("PRAGMA foreign_keys")).scalar()
     assert fk_enabled == 1
+
+
+def test_veg_false_filter_and_atomic_swap_cart_item(client: TestClient, seeded_db: Session) -> None:
+    from app.db.models import User
+    from app.services import cart as cart_service
+    from app.services.guardrails import GuardrailViolationError
+
+    # ?veg=false returns only restaurants that have at least one nonveg dish
+    nv_rests = client.get("/api/restaurants", params={"city": "Bengaluru", "is_open": "true", "veg": "false"}).json()
+    assert len(nv_rests) > 0
+    for r in nv_rests:
+        nv_count = seeded_db.query(Dish).filter(Dish.restaurant_id == r["id"], Dish.veg_type == "nonveg").count()
+        assert nv_count > 0
+
+    # Atomic swap keeps old item intact when replacement dish violates diet guardrail
+    hdrs = _signup_headers(client, "swapper@example.com", diet="veg")
+    me = client.get("/api/auth/me", headers=hdrs).json()
+    user = seeded_db.get(User, me["id"])
+    assert user is not None
+    rest, veg_dish = _find_open_restaurant_and_dish(seeded_db, veg_type="veg", has_allergen=False)
+    _, nv_dish = _find_open_restaurant_and_dish(seeded_db, veg_type="nonveg")
+    cart_service.add_to_cart(seeded_db, user, dish_id=veg_dish.id, quantity=2)
+
+    with pytest.raises(GuardrailViolationError) as exc_info:
+        cart_service.swap_cart_item(seeded_db, user, old_dish_id=veg_dish.id, new_dish_id=nv_dish.id)
+    assert exc_info.value.code == "DIET_VIOLATION"
+    # Old veg item is still safely in the cart
+    view = cart_service.view_cart(seeded_db, user)
+    assert len(view.items) == 1 and view.items[0].dish_id == veg_dish.id and view.items[0].quantity == 2

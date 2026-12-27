@@ -26,7 +26,6 @@ def agent_client(client: TestClient, db_session: Session, monkeypatch: pytest.Mo
         bind=db_session.get_bind(), autoflush=False, autocommit=False, expire_on_commit=False
     )
     monkeypatch.setattr(agent_mod, "_session_factory", test_factory)
-    agent_mod._sessions.clear()
     return client
 
 
@@ -123,6 +122,15 @@ def test_chat_sse_tool_loop_cart_event_and_reset(agent_client: TestClient, db_se
     # Cart snapshot event reflects the added item.
     cart_evt = next(d for n, d in events if n == "cart")
     assert cart_evt["item_count"] == 1
+
+    # Persisted session listing & message transcript work for owner and isolate others.
+    sessions = agent_client.get("/api/chat/sessions", headers=headers).json()
+    assert len(sessions) == 1 and sessions[0]["id"] == "s1"
+    transcript = agent_client.get("/api/chat/s1/messages", headers=headers).json()
+    assert any(m["role"] == "user" for m in transcript)
+    assert any(m["role"] == "assistant" for m in transcript)
+    assert agent_client.get("/api/chat/s1/messages", headers=other_headers).status_code == 404
+    assert agent_client.get("/api/chat/sessions", headers=other_headers).json() == []
 
     # Other user cannot clear agent1's session.
     other_del = agent_client.delete("/api/chat/s1", headers=other_headers)

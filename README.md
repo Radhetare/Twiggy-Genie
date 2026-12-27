@@ -75,3 +75,16 @@ Frontend production build:
 ```bash
 cd frontend && npm run build
 ```
+
+## Eval Results
+
+Measured locally against PostgreSQL (`120` restaurants, `3,000` dishes, `Dataset/intents.json`):
+
+| Mode | Intents | Task Success | Constraint Violations | Avg Tool Calls | Avg Latency | Est. Cost |
+|---|---:|---:|---:|---:|---:|---:|
+| **Offline** (deterministic guardrails & catalog) | 40 | **40/40 (100.0%)** | **0** | 3.17 | 259.96 ms | $0.00 |
+| **Live** (Groq primary → Gemini fallback, free tier, no pacing delay) | 25 | 6/25 (24.0%)\* | **0** | 0.52 | 1,934.53 ms | $0.00325 |
+
+*\*19 of the 25 live intents hit simultaneous free-tier `HTTP 429` rate limits on both Groq and Gemini during the unpaced burst run, triggering the `60s` circuit-breaker cooldown cleanly with **0 constraint violations** and **0 leaked API keys**. Re-run with paced requests or paid-tier keys for full live pass-rate measurement.*
+
+Raw reports are saved in `backend/evals/results_offline.json` and `backend/evals/results_live.json`.

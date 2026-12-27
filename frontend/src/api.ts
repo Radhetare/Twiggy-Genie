@@ -1,4 +1,12 @@
-import type { Cart, DietType, Order, OrderPreview, UserProfile } from "./types";
+import type {
+  Cart,
+  ChatSessionSummary,
+  DietType,
+  Order,
+  OrderPreview,
+  StoredChatMessage,
+  UserProfile,
+} from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
 
@@ -127,6 +135,12 @@ export const api = {
     request<{ cleared: boolean }>(`/api/chat/${sessionId}`, token, {
       method: "DELETE",
     }),
+
+  listChatSessions: (token: string) =>
+    request<ChatSessionSummary[]>("/api/chat/sessions", token),
+
+  getChatMessages: (token: string, sessionId: string) =>
+    request<StoredChatMessage[]>(`/api/chat/${sessionId}/messages`, token),
 };
 
 export interface StreamHandlers {

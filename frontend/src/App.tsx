@@ -4,6 +4,7 @@ import Markdown from "./Markdown";
 import type {
   Cart,
   ChatMessage,
+  ChatSessionSummary,
   DietType,
   Order,
   OrderPreview,
@@ -64,11 +65,51 @@ export default function App() {
   const [sideError, setSideError] = useState("");
   const [profileOpen, setProfileOpen] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
+  const [chatsOpen, setChatsOpen] = useState(false);
+  const [ordersOpen, setOrdersOpen] = useState(false);
+  const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  // G3: Subscribe to live order status transitions via SSE (cookie-authenticated).
+  const hasActiveOrder = orders.some((o) =>
+    ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"].includes(o.status)
+  );
+  useEffect(() => {
+    if (!token || !hasActiveOrder) return;
+    const base = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+    const es = new EventSource(`${base}/api/orders/stream`, { withCredentials: true });
+    es.addEventListener("order_status", (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          order_id: string;
+          restaurant_name: string;
+          status: string;
+          eta_minutes: number;
+        };
+        setOrders((prev) =>
+          prev.map((o) => (o.id === data.order_id ? { ...o, status: data.status } : o))
+        );
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: "assistant",
+            text: `📦 Order update from **${data.restaurant_name}**: status is now **${data.status.replace(/_/g, " ")}** (ETA ~${data.eta_minutes} min).`,
+            provider: "live-order-tracker",
+          },
+        ]);
+      } catch {
+        // ignore malformed event
+      }
+    });
+    return () => {
+      es.close();
+    };
+  }, [token, hasActiveOrder]);
 
   useEffect(() => {
     if (!token) {
@@ -132,6 +173,9 @@ export default function App() {
     setCart(EMPTY_CART);
     setPreview(null);
     setOrders([]);
+    setChatSessions([]);
+    setChatsOpen(false);
+    setOrdersOpen(false);
     if (reason) {
       setAuthError(reason);
     }
@@ -274,10 +318,58 @@ export default function App() {
     }
   }
 
-  async function resetChat() {
-    if (token && sessionId) {
-      await api.resetChat(token, sessionId).catch(() => {});
+  async function openChatsModal() {
+    if (!token) return;
+    setChatsOpen(true);
+    try {
+      setChatSessions(await api.listChatSessions(token));
+    } catch {
+      setChatSessions([]);
     }
+  }
+
+  async function loadSavedChat(sid: string) {
+    if (!token) return;
+    try {
+      const stored = await api.getChatMessages(token, sid);
+      setSessionId(sid);
+      setMessages(
+        stored.map((m) => ({
+          id: m.id,
+          role: m.role,
+          text: m.content,
+          provider: m.provider || undefined,
+        }))
+      );
+      setTrace([]);
+      setChatsOpen(false);
+    } catch (err) {
+      setSideError(err instanceof Error ? err.message : "Failed to load chat");
+    }
+  }
+
+  async function deleteSavedChat(sid: string) {
+    if (!token) return;
+    await api.resetChat(token, sid).catch(() => {});
+    setChatSessions((prev) => prev.filter((s) => s.id !== sid));
+    if (sessionId === sid) {
+      setSessionId(null);
+      setMessages([]);
+      setTrace([]);
+    }
+  }
+
+  async function openOrdersModal() {
+    if (!token) return;
+    setOrdersOpen(true);
+    try {
+      setOrders(await api.listOrders(token));
+    } catch {
+      // keep existing orders snapshot
+    }
+  }
+
+  async function resetChat() {
     setSessionId(null);
     setMessages([]);
     setTrace([]);
@@ -475,6 +567,12 @@ export default function App() {
           <span className="badge">
             {user.city} · {user.diet} · ₹{user.default_budget}
           </span>
+          <button className="btn btn-sm" onClick={openChatsModal}>
+            Chats
+          </button>
+          <button className="btn btn-sm" onClick={openOrdersModal}>
+            Orders ({orders.length})
+          </button>
           <button
             className="btn btn-sm"
             onClick={() => setTraceOpen((v) => !v)}
@@ -665,11 +763,26 @@ export default function App() {
           </div>
 
           <div className="panel">
-            <h3>Recent Orders</h3>
-            {orders.length === 0 ? (
-              <p className="muted">No orders yet.</p>
-            ) : (
-              orders.slice(0, 5).map((o) => (
+            <h3>Active Orders</h3>
+            {(() => {
+              const activeOrders = orders.filter((o) =>
+                ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"].includes(o.status)
+              );
+              if (activeOrders.length === 0) {
+                return (
+                  <p className="muted">
+                    No active orders.{" "}
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={openOrdersModal}
+                    >
+                      View previous orders →
+                    </button>
+                  </p>
+                );
+              }
+              return activeOrders.map((o) => (
                 <div className="cart-item" key={o.id}>
                   <div>
                     <div>
@@ -692,11 +805,114 @@ export default function App() {
                     </button>
                   )}
                 </div>
-              ))
-            )}
+              ));
+            })()}
           </div>
         </aside>
       </div>
+
+      {chatsOpen && (
+        <div className="modal-backdrop" onClick={() => setChatsOpen(false)}>
+          <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>Past Chats ({chatSessions.length}/20)</h3>
+              <button type="button" className="btn btn-sm" onClick={() => setChatsOpen(false)}>
+                Close
+              </button>
+            </div>
+            {chatSessions.length === 0 ? (
+              <p className="muted">No saved chats yet.</p>
+            ) : (
+              <div className="history-list">
+                {chatSessions.map((s) => (
+                  <div className="history-card" key={s.id}>
+                    <div
+                      className="history-card-body"
+                      onClick={() => loadSavedChat(s.id)}
+                    >
+                      <div className="history-title">{s.title}</div>
+                      <div className="muted">
+                        {s.message_count} messages ·{" "}
+                        {new Date(s.updated_at).toLocaleString()}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => deleteSavedChat(s.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {ordersOpen && (
+        <div className="modal-backdrop" onClick={() => setOrdersOpen(false)}>
+          <div className="modal modal-wide" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>Previous Orders ({orders.length})</h3>
+              <button type="button" className="btn btn-sm" onClick={() => setOrdersOpen(false)}>
+                Close
+              </button>
+            </div>
+            {orders.length === 0 ? (
+              <p className="muted">You haven't placed any orders yet.</p>
+            ) : (
+              <div className="history-list">
+                {orders.map((o) => (
+                  <div className="order-history-card" key={o.id}>
+                    <div className="row" style={{ justifyContent: "space-between" }}>
+                      <strong>{o.restaurant_name || o.restaurant_id}</strong>
+                      <span className={`status-pill status-${o.status.toLowerCase()}`}>
+                        {o.status}
+                      </span>
+                    </div>
+                    <div className="muted" style={{ marginTop: 4 }}>
+                      {new Date(o.created_at).toLocaleString()} · ETA {o.eta_minutes}m ·{" "}
+                      {o.delivery_address}
+                    </div>
+                    {o.items && o.items.length > 0 && (
+                      <ul className="order-items-list">
+                        {o.items.map((item, idx) => (
+                          <li key={`${item.dish_id}-${idx}`}>
+                            <span>
+                              {item.dish_name} × {item.quantity}
+                            </span>
+                            <span>₹{item.unit_price * item.quantity}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <div
+                      className="row"
+                      style={{ justifyContent: "space-between", marginTop: 8 }}
+                    >
+                      <strong>Total: ₹{o.subtotal}</strong>
+                      {["PLACED", "ACCEPTED", "PREPARING"].includes(o.status) && (
+                        <button
+                          className="btn btn-danger btn-sm"
+                          onClick={async () => {
+                            if (!token) return;
+                            await api.cancelOrder(token, o.id);
+                            setOrders(await api.listOrders(token));
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {profileOpen && (
         <div className="modal-backdrop" onClick={() => setProfileOpen(false)}>
