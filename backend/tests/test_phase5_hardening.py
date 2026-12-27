@@ -381,3 +381,38 @@ def test_security_audit_tier3_httponly_cookie_and_compose(client: TestClient, se
     compose_text = (BACKEND_DIR.parent / "docker-compose.yml").read_text(encoding="utf-8")
     assert "twiggy_dev_pw" not in compose_text
     assert "POSTGRES_PASSWORD:?" in compose_text
+
+
+def test_search_dishes_enforces_rules_across_all_cities(client: TestClient, seeded_db: Session) -> None:
+    from app.db.models import User
+    from app.services.catalog import search_dishes
+
+    for city in ("Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"):
+        user = User(
+            email=f"dish_search_{city.lower()}@example.com",
+            password_hash="x",
+            city=city,
+            address=city,
+            lat=12.97,
+            lng=77.59,
+            diet="jain",
+            allergens=["peanut"],
+            default_budget=500,
+        )
+        rows = search_dishes(
+            seeded_db,
+            user=user,
+            city=city,
+            max_price=500,
+            min_spice=0,
+            max_spice=3,
+            extra_allergens={"dairy"},
+        )
+        assert len(rows) > 0, f"Expected safe Jain dishes in {city}"
+        for row in rows:
+            assert row["veg_type"] == "veg"
+            assert row["jain_friendly"] is True
+            assert row["price"] <= 500
+            assert row["spice_level"] <= 3
+            assert "peanut" not in [a.lower() for a in row["allergens"]]
+            assert "dairy" not in [a.lower() for a in row["allergens"]]

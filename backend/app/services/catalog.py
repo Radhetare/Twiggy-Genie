@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.constants import CITY_CENTROIDS
+from app.core.constants import CITY_CENTROIDS, normalize_allergens
 from app.db.models import Dish, Restaurant, User
 from app.schemas.commerce import DishResponse, MenuResponse, RestaurantResponse
 from app.services.eta import DEFAULT_PREP_MINUTES, estimate_eta_minutes, haversine_km
@@ -165,3 +165,98 @@ def get_restaurant_menu(
         restaurant=_to_restaurant_response(restaurant, origin=origin, prep_minutes=prep),
         dishes=[DishResponse.model_validate(d) for d in dishes],
     )
+
+
+def search_dishes(
+    session: Session,
+    *,
+    user: User | None = None,
+    city: str | None = None,
+    cuisine: str | None = None,
+    query: str | None = None,
+    max_price: int | None = None,
+    min_spice: int | None = None,
+    max_spice: int | None = None,
+    max_prep_minutes: int | None = None,
+    is_open: bool = True,
+    extra_allergens: list[str] | set[str] | None = None,
+    limit: int = 12,
+) -> list[dict]:
+    """Filter dishes across restaurants enforcing open, diet, and allergen rules in code."""
+    from sqlalchemy import or_
+
+    effective_city = city.strip() if city else (user.city if user is not None else None)
+    stmt = (
+        select(Dish, Restaurant)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(Restaurant.is_open.is_(is_open))
+    )
+    if effective_city:
+        stmt = stmt.where(func.lower(Restaurant.city) == effective_city.lower())
+    if cuisine and cuisine.strip():
+        stmt = stmt.where(func.lower(Restaurant.cuisine).like(f"%{cuisine.strip().lower()}%"))
+    if max_price is not None:
+        stmt = stmt.where(Dish.price <= max_price)
+    if min_spice is not None:
+        stmt = stmt.where(Dish.spice_level >= min_spice)
+    if max_spice is not None:
+        stmt = stmt.where(Dish.spice_level <= max_spice)
+    if max_prep_minutes is not None:
+        stmt = stmt.where(Dish.prep_minutes <= max_prep_minutes)
+
+    if query and query.strip():
+        tokens = [t for t in query.strip().lower().split() if len(t) >= 3]
+        patterns = [f"%{query.strip().lower()}%"]
+        for tok in tokens[:5]:
+            p = f"%{tok}%"
+            if p not in patterns:
+                patterns.append(p)
+        clauses = []
+        for pattern in patterns:
+            clauses.append(func.lower(Dish.name).like(pattern))
+            clauses.append(func.lower(Restaurant.name).like(pattern))
+            clauses.append(func.lower(Restaurant.cuisine).like(pattern))
+        stmt = stmt.where(or_(*clauses))
+
+    diet = (user.diet if user is not None else "nonveg").strip().lower()
+    if diet == "jain":
+        stmt = stmt.where(Dish.veg_type == "veg", Dish.jain_friendly.is_(True))
+    elif diet == "veg":
+        stmt = stmt.where(Dish.veg_type == "veg")
+    elif diet == "eggetarian":
+        stmt = stmt.where(Dish.veg_type.in_(["veg", "egg"]))
+
+    restricted_allergens = set(normalize_allergens(user.allergens if user is not None else []))
+    if extra_allergens:
+        restricted_allergens |= set(normalize_allergens(list(extra_allergens)))
+
+    origin = _resolve_origin(user, effective_city)
+    rows: list[dict] = []
+    for dish, rest in session.execute(stmt).all():
+        dish_allergens = set(normalize_allergens(dish.allergens))
+        if restricted_allergens and (restricted_allergens & dish_allergens):
+            continue
+        eta_min = None
+        if origin is not None:
+            dist_km = haversine_km(origin[0], origin[1], rest.lat, rest.lng)
+            eta_min = estimate_eta_minutes(dish.prep_minutes, dist_km)
+        rows.append(
+            {
+                "dish_id": dish.id,
+                "name": dish.name,
+                "restaurant_id": rest.id,
+                "restaurant_name": rest.name,
+                "cuisine": rest.cuisine,
+                "price": int(dish.price),
+                "spice_level": int(dish.spice_level),
+                "prep_minutes": int(dish.prep_minutes),
+                "eta_minutes": eta_min,
+                "veg_type": dish.veg_type,
+                "jain_friendly": bool(dish.jain_friendly),
+                "allergens": list(dish.allergens or []),
+                "rating": float(dish.rating),
+            }
+        )
+
+    rows.sort(key=lambda r: (-r["rating"], r["price"], r["dish_id"]))
+    return rows[: max(1, min(limit, 30))]

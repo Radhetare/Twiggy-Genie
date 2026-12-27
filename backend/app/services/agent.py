@@ -112,10 +112,13 @@ def build_system_prompt(user: User) -> str:
         "asks for all of them).\n"
         "8. Always invoke tools via native function calling — never write fake tool calls "
         "as plain text like '[Called tools: ...]'.\n"
-        "9. When searching with search_restaurants, use a single short keyword or cuisine "
-        "(e.g. 'Desserts', 'North Indian', 'biryani') — never pass long synonym lists. "
-        "For 'spicy', call search_restaurants(is_open=true) without query='spicy', then "
-        "inspect dish spice_level via get_menu."
+        "9. Prefer search_dishes for food recommendations (spicy: min_spice=3, mild/light: "
+        "max_spice=1, quick: max_prep_minutes=15, cheap/budget: max_price=...). It enforces "
+        "open-restaurant, diet (including jain), and allergen filters in 1 call.\n"
+        "10. If no matching restaurant or dish is found after 2 attempts, STOP searching "
+        "immediately, explain honestly what isn't available, and suggest the closest alternative. "
+        "Unsupported diets/items (vegan, keto, halal, pizza, burger, coffee, cake) are not in the "
+        "catalog — say so honestly instead of guessing."
     )
 
 
@@ -129,6 +132,22 @@ def execute_mcp_tool(
 ) -> tuple[bool, Any]:
     """Execute one of the 9 MCP tools using the shared Phase 2/3 service layer."""
     try:
+        if tool_name == "search_dishes":
+            return False, catalog_service.search_dishes(
+                session,
+                user=user,
+                city=arguments.get("city"),
+                cuisine=arguments.get("cuisine"),
+                query=arguments.get("query"),
+                max_price=arguments.get("max_price"),
+                min_spice=arguments.get("min_spice"),
+                max_spice=arguments.get("max_spice"),
+                max_prep_minutes=arguments.get("max_prep_minutes"),
+                is_open=True,
+                extra_allergens=extra_allergens,
+                limit=int(arguments.get("limit", 12)),
+            )
+
         if tool_name == "search_restaurants":
             rows = catalog_service.search_restaurants(
                 session,
@@ -463,8 +482,29 @@ async def run_agent_stream(
                 )
             _trim_history(history)
 
-        fallback_msg = "I reached the maximum tool steps for this turn. Please try a narrower request."
+        # Final tool-less pass so the user always gets a helpful summary instead of a dead-end error.
+        try:
+            history.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Tool step limit reached. Using only the tool results already retrieved above, "
+                        "give a concise, honest answer to the user (mention if no matching open "
+                        "restaurant or dish was found and suggest the closest alternative)."
+                    ),
+                }
+            )
+            summary_resp = await call_with_fallback(history, system_prompt, [])
+            fallback_msg = (
+                summary_resp.text
+                or "I couldn't find an exact match for that right now. Would you like to try a different cuisine or city?"
+            )
+            last_provider = summary_resp.provider
+            last_model = summary_resp.model
+        except Exception:
+            fallback_msg = "I couldn't find an exact match for that right now. Would you like to try a different cuisine or city?"
         history.append({"role": "assistant", "content": fallback_msg})
+        _trim_history(history)
         yield _sse("delta", {"text": fallback_msg})
         yield _sse("done", {"session_id": sid, "provider": last_provider, "model": last_model})
     except LLMUnavailableError as exc:

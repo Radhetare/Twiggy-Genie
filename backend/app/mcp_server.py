@@ -96,6 +96,40 @@ def _tag_untrusted_restaurant(data: dict[str, Any]) -> dict[str, Any]:
 
 
 @mcp_server.tool(
+    name="search_dishes",
+    description=(
+        "Search safe dishes across open restaurants enforcing the authenticated user's diet "
+        "and allergen restrictions. Supports max_price, min_spice, max_spice, and max_prep_minutes."
+    ),
+)
+def tool_search_dishes(
+    city: str | None = None,
+    cuisine: str | None = None,
+    query: str | None = None,
+    max_price: int | None = None,
+    min_spice: int | None = None,
+    max_spice: int | None = None,
+    max_prep_minutes: int | None = None,
+    limit: int = 12,
+) -> CallToolResult:
+    return _run_for_user(
+        lambda s, u: catalog_service.search_dishes(
+            s,
+            user=u,
+            city=city,
+            cuisine=cuisine,
+            query=query,
+            max_price=max_price,
+            min_spice=min_spice,
+            max_spice=max_spice,
+            max_prep_minutes=max_prep_minutes,
+            is_open=True,
+            limit=limit,
+        )
+    )
+
+
+@mcp_server.tool(
     name="search_restaurants",
     description=(
         "Search restaurants with optional filters (city, cuisine, query, max_price_band, "

@@ -97,6 +97,27 @@ def is_real_key(key: str | None) -> bool:
 # Normalized JSON Schema definitions for all 9 MCP tools.
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
+        "name": "search_dishes",
+        "description": (
+            "Search safe dishes across open restaurants in 1 call. Automatically enforces "
+            "the user's diet (veg/jain/eggetarian/nonveg), allergens, and open-restaurant rules. "
+            "Prefer this for spicy/mild/light/quick/cheap/budget/diet queries."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "Optional city override"},
+                "cuisine": {"type": "string", "description": "Optional cuisine filter (e.g. Desserts, Healthy)"},
+                "query": {"type": "string", "description": "Optional short dish/keyword filter"},
+                "max_price": {"type": "integer", "description": "Max dish price in INR"},
+                "min_spice": {"type": "integer", "description": "Min spice level (0-5; spicy >= 3)"},
+                "max_spice": {"type": "integer", "description": "Max spice level (0-5; mild/light <= 1)"},
+                "max_prep_minutes": {"type": "integer", "description": "Max prep time in minutes (quick <= 15)"},
+                "limit": {"type": "integer", "description": "Max dishes to return (default 12)"},
+            },
+        },
+    },
+    {
         "name": "search_restaurants",
         "description": (
             "Search restaurants with optional filters. Defaults to the user's city. "
