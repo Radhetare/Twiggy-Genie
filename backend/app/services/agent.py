@@ -38,7 +38,14 @@ _GREETING_RE = re.compile(
 # Overridable in tests so agent tool calls share the isolated test DB engine.
 _session_factory: Callable[[], Session] = SessionLocal
 
-CART_AFFECTING_TOOLS = frozenset({"add_to_cart", "remove_from_cart", "clear_cart", "place_order"})
+CART_AFFECTING_TOOLS = frozenset(
+    {"add_to_cart", "remove_from_cart", "swap_cart_item", "clear_cart", "place_order"}
+)
+
+_ADDRESS_INTENT_RE = re.compile(
+    r"\b(address|deliver\s+to|drop\s+at|send\s+to|house|flat|apt|street|road|sector|pincode|pin\s+code)\b",
+    re.IGNORECASE,
+)
 
 
 def _utcnow() -> datetime:
@@ -294,6 +301,7 @@ def execute_mcp_tool(
     arguments: dict[str, Any],
     *,
     extra_allergens: set[str] | None = None,
+    allow_address_override: bool = True,
 ) -> tuple[bool, Any]:
     """Execute one of the MCP tools using the shared service layer."""
     try:
@@ -361,6 +369,17 @@ def execute_mcp_tool(
                 session, user, dish_id=str(arguments.get("dish_id", ""))
             ).model_dump(mode="json")
 
+        if tool_name == "swap_cart_item":
+            raw_qty = arguments.get("quantity")
+            return False, cart_service.swap_cart_item(
+                session,
+                user,
+                old_dish_id=str(arguments.get("old_dish_id", "")),
+                new_dish_id=str(arguments.get("new_dish_id", "")),
+                quantity=int(raw_qty) if raw_qty is not None else None,
+                extra_allergens=extra_allergens,
+            ).model_dump(mode="json")
+
         if tool_name == "preview_order":
             return False, orders_service.preview_order(session, user).model_dump(mode="json")
 
@@ -370,11 +389,21 @@ def execute_mcp_tool(
             ).model_dump(mode="json")
 
         if tool_name == "place_order":
+            requested_address = arguments.get("delivery_address")
+            if requested_address and not allow_address_override:
+                return True, {
+                    "error": "ADDRESS_OVERRIDE_BLOCKED",
+                    "message": (
+                        "Delivery address can only be overridden when the user explicitly "
+                        "provides a new delivery address in their message."
+                    ),
+                    "details": {},
+                }
             return False, orders_service.place_order(
                 session,
                 user,
                 confirmation_id=str(arguments.get("confirmation_id", "")),
-                delivery_address=arguments.get("delivery_address"),
+                delivery_address=requested_address,
             ).model_dump(mode="json")
 
         if tool_name == "list_orders":
@@ -534,6 +563,7 @@ async def run_agent_stream(
     tool_calls_count = 0
     seen_calls_in_turn: set[tuple[str, str]] = set()
     previewed_this_turn = False
+    allow_addr_override = bool(_ADDRESS_INTENT_RE.search(message))
 
     def _persist_msg(**kwargs: Any) -> None:
         db_m = _session_factory()
@@ -654,6 +684,7 @@ async def run_agent_stream(
                                 tc.name,
                                 tc.arguments,
                                 extra_allergens=active_extra_allergens,
+                                allow_address_override=allow_addr_override,
                             )
                             if tc.name == "preview_order" and not is_error:
                                 previewed_this_turn = True

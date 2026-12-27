@@ -240,3 +240,10 @@ def test_mcp_guardrails_high_value_and_untrusted_description(
 
     is_err, placed = _call_tool(mcp_client, tok, "place_order", {"confirmation_id": preview["confirmation_id"]})
     assert not is_err and placed["status"] == "PLACED"
+
+
+def test_mcp_search_restaurants_respects_jain_diet_parity(mcp_client: TestClient) -> None:
+    tok_jain = _signup_token(mcp_client, "mcpjain@example.com", city="Hyderabad", diet="jain", default_budget=1000)
+    is_err, rests = _call_tool(mcp_client, tok_jain, "search_restaurants", {"is_open": True})
+    assert not is_err and len(rests) > 0
+    assert all(r["cuisine"] not in ("Seafood", "Biryani") for r in rests)

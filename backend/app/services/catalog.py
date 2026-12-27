@@ -117,9 +117,9 @@ def search_restaurants(
 
     restaurants = list(session.scalars(stmt).all())
 
-    if (respect_user_diet and user is not None and restaurants) or (veg is True and restaurants):
-        diet = "veg" if veg is True else (user.diet or "nonveg").strip().lower()
-        restricted = set(normalize_allergens(user.allergens)) if user is not None else set()
+    if (respect_user_diet and user is not None and restaurants) or (veg is not None and restaurants):
+        diet = (user.diet or "nonveg").strip().lower() if (respect_user_diet and user is not None) else None
+        restricted = set(normalize_allergens(user.allergens)) if (respect_user_diet and user is not None) else set()
         if extra_allergens:
             restricted |= set(normalize_allergens(list(extra_allergens)))
         dish_stmt = select(Dish).where(Dish.restaurant_id.in_([r.id for r in restaurants]))
@@ -129,6 +129,10 @@ def search_restaurants(
             dish_stmt = dish_stmt.where(Dish.veg_type == "veg")
         elif diet == "eggetarian":
             dish_stmt = dish_stmt.where(Dish.veg_type.in_(["veg", "egg"]))
+        if veg is True:
+            dish_stmt = dish_stmt.where(Dish.veg_type == "veg")
+        elif veg is False:
+            dish_stmt = dish_stmt.where(Dish.veg_type == "nonveg")
         safe_restaurant_ids: set[str] = set()
         for d in session.scalars(dish_stmt).all():
             if restricted and (restricted & set(normalize_allergens(d.allergens))):

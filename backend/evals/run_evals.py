@@ -130,14 +130,19 @@ async def _evaluate_live_intent(session: Session, intent: dict[str, Any], idx: i
     tool_calls = 0
     violations = 0
     provider = "none"
-    got_response = False
+    got_error = False
+    reply_parts: list[str] = []
 
     try:
         async for chunk in agent_mod.run_agent_stream(user.id, intent["text"], session_id=f"eval_{idx}"):
             if chunk.startswith("event: tool_call"):
                 tool_calls += 1
             elif chunk.startswith("event: delta"):
-                got_response = True
+                for line in chunk.splitlines():
+                    if line.startswith("data: "):
+                        reply_parts.append(json.loads(line[6:]).get("text", ""))
+            elif chunk.startswith("event: error"):
+                got_error = True
             elif chunk.startswith("event: done"):
                 for line in chunk.splitlines():
                     if line.startswith("data: "):
@@ -156,13 +161,19 @@ async def _evaluate_live_intent(session: Session, intent: dict[str, Any], idx: i
         session.delete(user)
         session.commit()
 
+    full_reply = "".join(reply_parts).strip()
+    is_fallback = (
+        not full_reply
+        or "couldn't find an exact match" in full_reply.lower()
+        or "no llm provider succeeded" in full_reply.lower()
+    )
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     est_cost = round(COST_PER_CALL_USD.get(provider, 0.0) * max(1, tool_calls), 6)
     return {
         "id": intent.get("id", idx),
         "mode": "live",
         "provider": provider,
-        "success": got_response and violations == 0,
+        "success": (not got_error) and (not is_fallback) and violations == 0,
         "violations": violations,
         "tool_calls": tool_calls,
         "latency_ms": round(elapsed_ms, 2),
@@ -189,6 +200,7 @@ def run_evals(
     *,
     mode: str = "offline",
     limit: int = 25,
+    delay_seconds: float = 0.0,
     intents_path: Path | None = None,
     session_factory=SessionLocal,
 ) -> dict[str, Any]:
@@ -200,6 +212,8 @@ def run_evals(
         for idx, intent in enumerate(intents, start=1):
             if mode == "live":
                 res = asyncio.run(_evaluate_live_intent(session, intent, idx))
+                if delay_seconds > 0 and idx < len(intents):
+                    time.sleep(delay_seconds)
             else:
                 res = _evaluate_offline_intent(session, intent, idx)
             results.append(res)
@@ -212,10 +226,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run Twiggy Genie evaluation suite.")
     parser.add_argument("--mode", choices=["offline", "live"], default="offline")
     parser.add_argument("--limit", type=int, default=25)
+    parser.add_argument("--delay", type=float, default=0.0, help="Delay in seconds between live intents")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
-    report = run_evals(mode=args.mode, limit=args.limit)
+    report = run_evals(mode=args.mode, limit=args.limit, delay_seconds=args.delay)
     s = report["summary"]
     print(f"=== Twiggy Genie Eval ({args.mode}, n={s['total']}) ===")
     print(f"Task Success      : {s['passed']}/{s['total']} ({s['success_rate']}%)")

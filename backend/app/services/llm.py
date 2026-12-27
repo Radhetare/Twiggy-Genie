@@ -191,6 +191,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "swap_cart_item",
+        "description": (
+            "Atomically swap one dish in the cart for another dish (validates open, diet, "
+            "and allergen rules before removing the old dish)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "old_dish_id": {"type": "string", "description": "Dish ID currently in cart"},
+                "new_dish_id": {"type": "string", "description": "Replacement dish ID"},
+                "quantity": {"type": "integer", "description": "Optional new quantity"},
+            },
+            "required": ["old_dish_id", "new_dish_id"],
+        },
+    },
+    {
         "name": "preview_order",
         "description": (
             "Preview the current cart order and return a single-use expiring confirmation_id "

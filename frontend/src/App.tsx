@@ -74,6 +74,43 @@ export default function App() {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // G3: Subscribe to live order status transitions via SSE (cookie-authenticated).
+  const hasActiveOrder = orders.some((o) =>
+    ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"].includes(o.status)
+  );
+  useEffect(() => {
+    if (!token || !hasActiveOrder) return;
+    const base = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+    const es = new EventSource(`${base}/api/orders/stream`, { withCredentials: true });
+    es.addEventListener("order_status", (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          order_id: string;
+          restaurant_name: string;
+          status: string;
+          eta_minutes: number;
+        };
+        setOrders((prev) =>
+          prev.map((o) => (o.id === data.order_id ? { ...o, status: data.status } : o))
+        );
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: "assistant",
+            text: `📦 Order update from **${data.restaurant_name}**: status is now **${data.status.replace(/_/g, " ")}** (ETA ~${data.eta_minutes} min).`,
+            provider: "live-order-tracker",
+          },
+        ]);
+      } catch {
+        // ignore malformed event
+      }
+    });
+    return () => {
+      es.close();
+    };
+  }, [token, hasActiveOrder]);
+
   useEffect(() => {
     if (!token) {
       setUser(null);
