@@ -236,14 +236,13 @@ def test_security_audit_tier1_idle_and_eval_gating(
     assert client.post("/api/auth/logout", headers=hdrs2).status_code == 200
     assert client.get("/api/auth/me", headers=hdrs2).status_code == 401
 
-    # 4. Per-user session cap evicts oldest sessions
-    agent_mod._sessions.clear()
-    agent_mod._session_last_used.clear()
-    agent_mod._session_allergens.clear()
+    # 4. Per-user DB session cap (20) auto-prunes oldest sessions
+    cap_user_hdrs = _signup_headers(client, "cap_user@example.com", diet="nonveg")
+    cap_user_id = client.get("/api/auth/me", headers=cap_user_hdrs).json()["id"]
     for i in range(agent_mod.MAX_SESSIONS_PER_USER + 3):
-        agent_mod.get_session_history("cap_user", f"sid_{i}")
-    user_sids = [k for k in agent_mod._sessions if k[0] == "cap_user"]
-    assert len(user_sids) == agent_mod.MAX_SESSIONS_PER_USER
+        agent_mod._get_or_create_session(seeded_db, cap_user_id, f"cap_sid_{i}", f"hello {i}")
+    kept = agent_mod.list_user_sessions(seeded_db, cap_user_id)
+    assert len(kept) == agent_mod.MAX_SESSIONS_PER_USER
 
     # 5. Same-turn preview_order -> place_order blocked by USER_CONFIRMATION_REQUIRED
     monkeypatch.setattr(agent_mod, "_session_factory", sessionmaker(bind=seeded_db.get_bind(), expire_on_commit=False))

@@ -72,6 +72,9 @@ def search_restaurants(
     min_rating: float | None = None,
     max_eta_minutes: int | None = None,
     is_open: bool | None = None,
+    veg: bool | None = None,
+    respect_user_diet: bool = False,
+    extra_allergens: list[str] | set[str] | None = None,
 ) -> list[RestaurantResponse]:
     """Filter restaurants deterministically and attach Haversine distance/ETA."""
     effective_city = city.strip() if city else (user.city if user is not None else None)
@@ -113,6 +116,26 @@ def search_restaurants(
         stmt = stmt.where(or_(*clauses))
 
     restaurants = list(session.scalars(stmt).all())
+
+    if (respect_user_diet and user is not None and restaurants) or (veg is True and restaurants):
+        diet = "veg" if veg is True else (user.diet or "nonveg").strip().lower()
+        restricted = set(normalize_allergens(user.allergens)) if user is not None else set()
+        if extra_allergens:
+            restricted |= set(normalize_allergens(list(extra_allergens)))
+        dish_stmt = select(Dish).where(Dish.restaurant_id.in_([r.id for r in restaurants]))
+        if diet == "jain":
+            dish_stmt = dish_stmt.where(Dish.veg_type == "veg", Dish.jain_friendly.is_(True))
+        elif diet == "veg":
+            dish_stmt = dish_stmt.where(Dish.veg_type == "veg")
+        elif diet == "eggetarian":
+            dish_stmt = dish_stmt.where(Dish.veg_type.in_(["veg", "egg"]))
+        safe_restaurant_ids: set[str] = set()
+        for d in session.scalars(dish_stmt).all():
+            if restricted and (restricted & set(normalize_allergens(d.allergens))):
+                continue
+            safe_restaurant_ids.add(d.restaurant_id)
+        restaurants = [r for r in restaurants if r.id in safe_restaurant_ids]
+
     prep_map = _restaurant_prep_map(session, [r.id for r in restaurants])
     origin = _resolve_origin(user, effective_city)
 

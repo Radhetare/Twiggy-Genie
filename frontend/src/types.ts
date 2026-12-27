@@ -58,6 +58,13 @@ export interface OrderPreview {
   warnings: GuardrailWarning[];
 }
 
+export interface OrderItem {
+  dish_id: string;
+  dish_name: string;
+  unit_price: number;
+  quantity: number;
+}
+
 export interface Order {
   id: string;
   restaurant_id: string;
@@ -66,6 +73,23 @@ export interface Order {
   subtotal: number;
   eta_minutes: number;
   delivery_address: string;
+  created_at: string;
+  items: OrderItem[];
+}
+
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  provider?: string | null;
   created_at: string;
 }
 
