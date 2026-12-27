@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
+from app.core.config import settings
 from app.db.models import User
 from app.schemas.commerce import (
     ConfirmHighValueRequest,
@@ -81,6 +82,11 @@ def advance_single_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderResponse:
+    if not settings.enable_order_simulator:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Order status simulator endpoint is disabled.",
+        )
     return advance_order(db, current_user, order_id)
 
 

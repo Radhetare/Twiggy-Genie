@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -23,7 +25,47 @@ _PLACEHOLDER_KEYS = frozenset(
     }
 )
 
-LLM_TIMEOUT_SECONDS = 30.0
+LLM_TIMEOUT_SECONDS = 12.0
+PROVIDER_COOLDOWN_SECONDS = 60.0
+
+_provider_cooldown_until: dict[str, float] = {}
+
+# Shared keep-alive httpx client per running event loop (avoids fresh TLS handshakes per step).
+_http_clients: dict[int, httpx.AsyncClient] = {}
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    loop_id = id(asyncio.get_running_loop())
+    client = _http_clients.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=LLM_TIMEOUT_SECONDS,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+        _http_clients[loop_id] = client
+    return client
+
+
+async def close_http_client() -> None:
+    for loop_id, client in list(_http_clients.items()):
+        _http_clients.pop(loop_id, None)
+        if not client.is_closed:
+            await client.aclose()
+
+
+def _is_on_cooldown(provider: str) -> bool:
+    return _provider_cooldown_until.get(provider, 0.0) > time.monotonic()
+
+
+def _mark_cooldown(provider: str, exc: Exception) -> None:
+    if isinstance(exc, httpx.TimeoutException):
+        _provider_cooldown_until[provider] = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+    elif isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {429, 500, 502, 503, 504}:
+        _provider_cooldown_until[provider] = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+
+
+def reset_provider_cooldowns() -> None:
+    _provider_cooldown_until.clear()
 
 
 class LLMUnavailableError(Exception):
@@ -35,6 +77,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: str | None = None
 
 
 @dataclass
@@ -111,6 +154,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "parameters": {"type": "object", "properties": {}},
     },
     {
+        "name": "clear_cart",
+        "description": "Remove all items from the user's cart, leaving it completely empty.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "remove_from_cart",
+        "description": "Remove a specific dish from the user's cart by dish_id.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "dish_id": {"type": "string", "description": "Exact dish ID to remove"},
+            },
+            "required": ["dish_id"],
+        },
+    },
+    {
         "name": "preview_order",
         "description": (
             "Preview the current cart order and return a single-use expiring confirmation_id "
@@ -148,6 +207,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "list_orders",
+        "description": "List all past and active orders placed by the user (including cancelled ones) with items, totals, and statuses.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
         "name": "track_order",
         "description": "Track an order owned by the user by order_id.",
         "parameters": {
@@ -172,7 +236,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
-def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _to_gemini_contents(
+    messages: list[dict[str, Any]], *, allow_native_tools: bool = True
+) -> list[dict[str, Any]]:
     contents: list[dict[str, Any]] = []
     i = 0
     while i < len(messages):
@@ -184,8 +250,46 @@ def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif role == "assistant":
             tcs = msg.get("tool_calls") or []
             if tcs:
-                # Only keep assistant prose if present; never put "[Called tools: ...]" in a
-                # model turn or Gemini 3.5 will mimic that text instead of emitting functionCall.
+                # Gemini 3.x requires thought_signature on functionCall parts. Use native
+                # functionCall/functionResponse when allowed & signatures are present.
+                all_signed = allow_native_tools and all(tc.get("thought_signature") for tc in tcs)
+                if all_signed:
+                    parts: list[dict[str, Any]] = []
+                    if msg.get("content"):
+                        parts.append({"text": msg["content"]})
+                    for tc in tcs:
+                        parts.append(
+                            {
+                                "functionCall": {
+                                    "name": tc["name"],
+                                    "args": tc.get("arguments") or {},
+                                },
+                                "thoughtSignature": tc["thought_signature"],
+                            }
+                        )
+                    contents.append({"role": "model", "parts": parts})
+                    i += 1
+                    # Group immediately following tool messages into one native functionResponse turn.
+                    resp_parts: list[dict[str, Any]] = []
+                    while i < len(messages) and messages[i]["role"] == "tool":
+                        tmsg = messages[i]
+                        try:
+                            parsed = json.loads(tmsg.get("content", "{}"))
+                            response_obj = parsed if isinstance(parsed, dict) else {"result": parsed}
+                        except json.JSONDecodeError:
+                            response_obj = {"result": tmsg.get("content", "")}
+                        resp_parts.append(
+                            {
+                                "functionResponse": {
+                                    "name": tmsg["name"],
+                                    "response": response_obj,
+                                }
+                            }
+                        )
+                        i += 1
+                    if resp_parts:
+                        contents.append({"role": "user", "parts": resp_parts})
+                    continue
                 if msg.get("content"):
                     contents.append({"role": "model", "parts": [{"text": msg["content"]}]})
             elif msg.get("content"):
@@ -257,22 +361,31 @@ async def call_gemini(
     *,
     api_key: str,
     model: str,
+    allow_native_tools: bool = True,
 ) -> LLMResponse:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
-        "contents": _to_gemini_contents(messages),
+        "contents": _to_gemini_contents(messages, allow_native_tools=allow_native_tools),
         "tools": [{"functionDeclarations": tools}],
     }
-    async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
-        # Send API key in header instead of URL query param so it can never leak in URL logs/errors.
+    client = _get_http_client()
+    # Send API key in header instead of URL query param so it can never leak in URL logs/errors.
+    resp = await client.post(
+        url,
+        headers={"x-goog-api-key": api_key},
+        json=payload,
+    )
+    # If prior multi-turn tool history triggers 400, retry once with flattened context text.
+    if resp.status_code == 400 and allow_native_tools:
+        payload["contents"] = _to_gemini_contents(messages, allow_native_tools=False)
         resp = await client.post(
             url,
             headers={"x-goog-api-key": api_key},
             json=payload,
         )
-        resp.raise_for_status()
-        data = resp.json()
+    resp.raise_for_status()
+    data = resp.json()
 
     candidates = data.get("candidates") or []
     if not candidates:
@@ -291,6 +404,7 @@ async def call_gemini(
                     id=f"gemini_{uuid4().hex[:8]}",
                     name=fc["name"],
                     arguments=dict(fc.get("args") or {}),
+                    thought_signature=part.get("thoughtSignature"),
                 )
             )
     return LLMResponse(
@@ -318,14 +432,14 @@ async def call_groq(
         "tool_choice": "auto",
         "temperature": 0.2,
     }
-    async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
-        resp = await client.post(
-            url,
-            headers={"Authorization": f"Bearer {api_key}"},
-            json=payload,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+    client = _get_http_client()
+    resp = await client.post(
+        url,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json=payload,
+    )
+    resp.raise_for_status()
+    data = resp.json()
 
     choices = data.get("choices") or []
     if not choices:
@@ -358,43 +472,51 @@ async def call_with_fallback(
     system_prompt: str,
     tools: list[dict[str, Any]] | None = None,
 ) -> LLMResponse:
-    """Try Gemini primary, automatically falling back to Groq on missing key or errors."""
+    """Try Groq primary (low latency), automatically falling back to Gemini on missing key or errors."""
     tool_list = tools if tools is not None else TOOL_DEFINITIONS
     errors: list[str] = []
 
-    if is_real_key(settings.gemini_api_key):
-        try:
-            return await call_gemini(
-                messages,
-                system_prompt,
-                tool_list,
-                api_key=settings.gemini_api_key.strip(),  # type: ignore[union-attr]
-                model=settings.gemini_model,
-            )
-        except Exception as exc:
-            safe = _sanitize_error(exc, settings.gemini_api_key)
-            logger.warning("Gemini failed (%s); attempting Groq fallback", safe)
-            errors.append(f"gemini: {safe}")
-    else:
-        errors.append("gemini: API key not configured")
-
     if is_real_key(settings.groq_api_key):
-        try:
-            return await call_groq(
-                messages,
-                system_prompt,
-                tool_list,
-                api_key=settings.groq_api_key.strip(),  # type: ignore[union-attr]
-                model=settings.groq_model,
-            )
-        except Exception as exc:
-            safe = _sanitize_error(exc, settings.groq_api_key)
-            logger.warning("Groq fallback failed (%s)", safe)
-            errors.append(f"groq: {safe}")
+        if _is_on_cooldown("groq"):
+            errors.append("groq: temporarily on cooldown")
+        else:
+            try:
+                return await call_groq(
+                    messages,
+                    system_prompt,
+                    tool_list,
+                    api_key=settings.groq_api_key.strip(),  # type: ignore[union-attr]
+                    model=settings.groq_model,
+                )
+            except Exception as exc:
+                _mark_cooldown("groq", exc)
+                safe = _sanitize_error(exc, settings.groq_api_key)
+                logger.warning("Groq failed (%s); attempting Gemini fallback", safe)
+                errors.append(f"groq: {safe}")
     else:
         errors.append("groq: API key not configured")
 
+    if is_real_key(settings.gemini_api_key):
+        if _is_on_cooldown("gemini"):
+            errors.append("gemini: temporarily on cooldown")
+        else:
+            try:
+                return await call_gemini(
+                    messages,
+                    system_prompt,
+                    tool_list,
+                    api_key=settings.gemini_api_key.strip(),  # type: ignore[union-attr]
+                    model=settings.gemini_model,
+                )
+            except Exception as exc:
+                _mark_cooldown("gemini", exc)
+                safe = _sanitize_error(exc, settings.gemini_api_key)
+                logger.warning("Gemini fallback failed (%s)", safe)
+                errors.append(f"gemini: {safe}")
+    else:
+        errors.append("gemini: API key not configured")
+
     raise LLMUnavailableError(
-        "No LLM provider succeeded. Configure GEMINI_API_KEY or GROQ_API_KEY in .env. "
+        "No LLM provider succeeded. Configure GROQ_API_KEY or GEMINI_API_KEY in .env. "
         f"Details: {'; '.join(errors)}"
     )

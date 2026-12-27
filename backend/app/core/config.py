@@ -24,6 +24,18 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
     eval_jwt_expire_minutes: int = 120
+    session_idle_seconds: int = 120
+    eval_api_key: str | None = None
+    allow_eval_chat: bool = False
+    rate_limit_enabled: bool = True
+    enable_order_simulator: bool = True
+    cookie_secure: bool = False
+    mcp_enable_dns_rebinding_protection: bool = False
+    mcp_allowed_hosts: str = "localhost,127.0.0.1,localhost:8000,127.0.0.1:8000"
+
+    @property
+    def mcp_allowed_host_list(self) -> list[str]:
+        return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
 
     @field_validator("jwt_secret")
     @classmethod

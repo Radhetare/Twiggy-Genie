@@ -42,6 +42,10 @@ def db_session(tmp_path: Path) -> Generator[Session, None, None]:
 
 @pytest.fixture()
 def client(db_session: Session) -> Generator[TestClient, None, None]:
+    from app.core.rate_limit import reset_rate_limits
+
+    reset_rate_limits()
+
     def _override_get_db() -> Generator[Session, None, None]:
         yield db_session
 
@@ -49,3 +53,4 @@ def client(db_session: Session) -> Generator[TestClient, None, None]:
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+    reset_rate_limits()
