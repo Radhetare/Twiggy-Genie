@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: twiggy
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-twiggy_dev_pw}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: twiggy_genie
     ports:
       - "127.0.0.1:5433:5432"
@@ -23,7 +23,7 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+psycopg://twiggy:twiggy_dev_pw@postgres:5432/twiggy_genie}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+psycopg://twiggy:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/twiggy_genie}
     ports:
       - "8000:8000"
     depends_on:

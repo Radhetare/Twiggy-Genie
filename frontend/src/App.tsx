@@ -13,6 +13,8 @@ import type {
 
 const CITIES = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"];
 const DIETS: DietType[] = ["veg", "jain", "eggetarian", "nonveg"];
+const SESSION_IDLE_MS = 2 * 60 * 1000; // 2 minutes inactivity auto-logout
+const LAST_ACTIVE_KEY = "tg_last_active";
 const SUGGESTIONS = [
   "Show open restaurants in my city",
   "Find high-rated veg food under ₹500",
@@ -100,6 +102,7 @@ export default function App() {
               default_budget: Number(budget) || 500,
             });
       localStorage.setItem("tg_token", res.token);
+      localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()));
       setToken(res.token);
       setUser(res.user);
     } catch (err) {
@@ -107,8 +110,12 @@ export default function App() {
     }
   }
 
-  function logout() {
+  function logout(reason?: string) {
+    if (token) {
+      api.logout(token).catch(() => {});
+    }
     localStorage.removeItem("tg_token");
+    localStorage.removeItem(LAST_ACTIVE_KEY);
     setToken(null);
     setUser(null);
     setMessages([]);
@@ -117,7 +124,57 @@ export default function App() {
     setCart(EMPTY_CART);
     setPreview(null);
     setOrders([]);
+    if (reason) {
+      setAuthError(reason);
+    }
   }
+
+  useEffect(() => {
+    if (!token) return;
+
+    const now = Date.now();
+    const stored = Number(localStorage.getItem(LAST_ACTIVE_KEY) || "0");
+    if (stored > 0 && now - stored >= SESSION_IDLE_MS) {
+      logout("You were logged out after 2 minutes of inactivity.");
+      return;
+    }
+
+    let lastWrite = now;
+    localStorage.setItem(LAST_ACTIVE_KEY, String(now));
+
+    const recordActivity = () => {
+      const ts = Date.now();
+      if (ts - lastWrite >= 1000) {
+        lastWrite = ts;
+        localStorage.setItem(LAST_ACTIVE_KEY, String(ts));
+      }
+    };
+
+    const checkIdle = () => {
+      const last = Number(localStorage.getItem(LAST_ACTIVE_KEY) || "0");
+      if (last > 0 && Date.now() - last >= SESSION_IDLE_MS) {
+        logout("You were logged out after 2 minutes of inactivity.");
+      }
+    };
+
+    const events: (keyof WindowEventMap)[] = [
+      "mousemove",
+      "mousedown",
+      "keydown",
+      "scroll",
+      "touchstart",
+      "pointerdown",
+    ];
+    events.forEach((ev) => window.addEventListener(ev, recordActivity, { passive: true }));
+    document.addEventListener("visibilitychange", checkIdle);
+    const interval = window.setInterval(checkIdle, 5000);
+
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, recordActivity));
+      document.removeEventListener("visibilitychange", checkIdle);
+      window.clearInterval(interval);
+    };
+  }, [token]);
 
   async function sendMessage(text: string) {
     if (!token || !text.trim() || sending) return;
@@ -400,7 +457,7 @@ export default function App() {
           <button className="btn btn-sm" onClick={resetChat}>
             New Chat
           </button>
-          <button className="btn btn-sm" onClick={logout}>
+          <button className="btn btn-sm" onClick={() => logout()}>
             Logout
           </button>
         </div>

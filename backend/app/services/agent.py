@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
+import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from uuid import uuid4
@@ -14,19 +17,47 @@ from app.db.session import SessionLocal
 from app.services import cart as cart_service
 from app.services import catalog as catalog_service
 from app.services import orders as orders_service
+from app.services.allergen_guard import detect_allergen_keywords
 from app.services.guardrails import GuardrailViolationError
 from app.services.llm import LLMUnavailableError, TOOL_DEFINITIONS, call_with_fallback
 
+logger = logging.getLogger(__name__)
+
 MAX_HISTORY_MESSAGES = 30
-MAX_TOOL_ITERATIONS = 6
+MAX_TOOL_ITERATIONS = 8
+MAX_SESSIONS_PER_USER = 5
+SESSION_TTL_SECONDS = 1800.0
 
 # In-memory conversation store keyed by (user_id, session_id).
 _sessions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+_session_last_used: dict[tuple[str, str], float] = {}
+_session_allergens: dict[tuple[str, str], set[str]] = {}
+
+
+def _prune_and_cap_sessions(user_id: str) -> None:
+    now = time.monotonic()
+    expired = [k for k, ts in _session_last_used.items() if now - ts >= SESSION_TTL_SECONDS]
+    for key in expired:
+        _sessions.pop(key, None)
+        _session_last_used.pop(key, None)
+        _session_allergens.pop(key, None)
+    user_keys = sorted(
+        (k for k in _session_last_used if k[0] == user_id),
+        key=lambda k: _session_last_used[k],
+    )
+    while len(user_keys) > MAX_SESSIONS_PER_USER:
+        oldest = user_keys.pop(0)
+        _sessions.pop(oldest, None)
+        _session_last_used.pop(oldest, None)
+        _session_allergens.pop(oldest, None)
 
 # Overridable in tests so agent tool calls share the isolated test DB engine.
 _session_factory: Callable[[], Session] = SessionLocal
 
-CART_AFFECTING_TOOLS = frozenset({"add_to_cart", "place_order"})
+_GREETING_RE = re.compile(
+    r"^\s*(hi+|hello+|hey+|helo+|hii+|namaste|good\s+(morning|afternoon|evening)|yo)\s*[!?.]*\s*$",
+    re.IGNORECASE,
+)
 
 
 def _sse(event: str, data: dict[str, Any]) -> str:
@@ -34,16 +65,26 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 
 
 def get_session_history(user_id: str, session_id: str) -> list[dict[str, Any]]:
-    return _sessions.setdefault((user_id, session_id), [])
+    key = (user_id, session_id)
+    _session_last_used[key] = time.monotonic()
+    _prune_and_cap_sessions(user_id)
+    return _sessions.setdefault(key, [])
 
 
 def clear_session_history(user_id: str, session_id: str) -> bool:
-    return _sessions.pop((user_id, session_id), None) is not None
+    key = (user_id, session_id)
+    _session_last_used.pop(key, None)
+    _session_allergens.pop(key, None)
+    return _sessions.pop(key, None) is not None
 
 
 def _trim_history(history: list[dict[str, Any]]) -> None:
-    if len(history) > MAX_HISTORY_MESSAGES:
-        del history[:-MAX_HISTORY_MESSAGES]
+    if len(history) <= MAX_HISTORY_MESSAGES:
+        return
+    del history[:-MAX_HISTORY_MESSAGES]
+    # Never leave orphan tool/assistant messages at the start of history.
+    while history and history[0].get("role") != "user":
+        history.pop(0)
 
 
 def build_system_prompt(user: User) -> str:
@@ -70,7 +111,11 @@ def build_system_prompt(user: User) -> str:
         "7. Keep restaurant lists scannable (show the top 8-10 best matches unless the user "
         "asks for all of them).\n"
         "8. Always invoke tools via native function calling — never write fake tool calls "
-        "as plain text like '[Called tools: ...]'."
+        "as plain text like '[Called tools: ...]'.\n"
+        "9. When searching with search_restaurants, use a single short keyword or cuisine "
+        "(e.g. 'Desserts', 'North Indian', 'biryani') — never pass long synonym lists. "
+        "For 'spicy', call search_restaurants(is_open=true) without query='spicy', then "
+        "inspect dish spice_level via get_menu."
     )
 
 
@@ -79,6 +124,8 @@ def execute_mcp_tool(
     user: User,
     tool_name: str,
     arguments: dict[str, Any],
+    *,
+    extra_allergens: set[str] | None = None,
 ) -> tuple[bool, Any]:
     """Execute one of the 9 MCP tools using the shared Phase 2/3 service layer."""
     try:
@@ -113,11 +160,20 @@ def execute_mcp_tool(
                 dish_id=str(arguments.get("dish_id", "")),
                 quantity=int(arguments.get("quantity", 1)),
                 clear_existing=bool(arguments.get("clear_existing", False)),
+                extra_allergens=extra_allergens,
             )
             return False, cart.model_dump(mode="json")
 
         if tool_name == "view_cart":
             return False, cart_service.view_cart(session, user).model_dump(mode="json")
+
+        if tool_name == "clear_cart":
+            return False, cart_service.clear_cart(session, user).model_dump(mode="json")
+
+        if tool_name == "remove_from_cart":
+            return False, cart_service.remove_cart_item(
+                session, user, dish_id=str(arguments.get("dish_id", ""))
+            ).model_dump(mode="json")
 
         if tool_name == "preview_order":
             return False, orders_service.preview_order(session, user).model_dump(mode="json")
@@ -134,6 +190,11 @@ def execute_mcp_tool(
                 confirmation_id=str(arguments.get("confirmation_id", "")),
                 delivery_address=arguments.get("delivery_address"),
             ).model_dump(mode="json")
+
+        if tool_name == "list_orders":
+            return False, [
+                o.model_dump(mode="json") for o in orders_service.list_orders(session, user)
+            ]
 
         if tool_name == "track_order":
             return False, orders_service.get_order(
@@ -181,7 +242,6 @@ def _compact_tool_result_for_history(tool_name: str, result: Any) -> Any:
                 "cuisine": rest.get("cuisine"),
                 "is_open": rest.get("is_open"),
                 "eta_min": rest.get("eta_minutes"),
-                "description_untrusted": (rest.get("description") or "")[:180],
             },
             "dishes": [
                 {
@@ -212,6 +272,9 @@ def _summarize_result(result: Any) -> Any:
     return result
 
 
+CART_AFFECTING_TOOLS = frozenset({"add_to_cart", "remove_from_cart", "clear_cart", "place_order"})
+
+
 async def run_agent_stream(
     user_id: str,
     message: str,
@@ -227,6 +290,9 @@ async def run_agent_stream(
             yield _sse("error", {"message": "Authenticated user not found."})
             return
         system_prompt = build_system_prompt(user)
+        user_city = user.city
+        user_diet = user.diet
+        user_budget = user.default_budget
     finally:
         session.close()
 
@@ -234,8 +300,37 @@ async def run_agent_stream(
     history.append({"role": "user", "content": message})
     _trim_history(history)
 
+    # Instant greeting fast-path (0 LLM latency, $0 cost).
+    if _GREETING_RE.match(message):
+        greeting = (
+            f"Hi! I'm **Twiggy Genie**, ready to help you order in **{user_city}** "
+            f"({user_diet}, default budget ₹{user_budget}). "
+            "Ask for restaurants, a dish, your cart, or past orders!"
+        )
+        history.append({"role": "assistant", "content": greeting})
+        _trim_history(history)
+        yield _sse("delta", {"text": greeting})
+        yield _sse("done", {"session_id": sid, "provider": "fast-path", "model": "local"})
+        return
+
+    detected_allergens = detect_allergen_keywords(message)
+    session_key = (user_id, sid)
+    if detected_allergens:
+        _session_allergens.setdefault(session_key, set()).update(detected_allergens)
+    active_extra_allergens = _session_allergens.get(session_key, set())
+    if active_extra_allergens:
+        system_prompt += (
+            f"\nIn-message allergen restriction detected: [{', '.join(sorted(active_extra_allergens))}]. "
+            "Do NOT recommend or add dishes containing these allergens (hard-blocked in code). "
+            "Remind the user to confirm cross-contamination risks directly with the restaurant."
+        )
+
     last_provider = "none"
     last_model = "none"
+    turn_start = time.perf_counter()
+    tool_calls_count = 0
+    seen_calls_in_turn: set[tuple[str, str]] = set()
+    previewed_this_turn = False
 
     try:
         for _ in range(MAX_TOOL_ITERATIONS):
@@ -247,6 +342,14 @@ async def run_agent_stream(
                 final_text = llm_resp.text or "Done."
                 history.append({"role": "assistant", "content": final_text})
                 _trim_history(history)
+                latency_ms = round((time.perf_counter() - turn_start) * 1000.0, 1)
+                logger.info(
+                    "chat_turn provider=%s model=%s latency_ms=%.1f tool_calls=%d",
+                    last_provider,
+                    last_model,
+                    latency_ms,
+                    tool_calls_count,
+                )
                 for i in range(0, len(final_text), 40):
                     yield _sse("delta", {"text": final_text[i : i + 40]})
                 yield _sse(
@@ -260,13 +363,26 @@ async def run_agent_stream(
                     "role": "assistant",
                     "content": llm_resp.text,
                     "tool_calls": [
-                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        {
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                            **(
+                                {"thought_signature": tc.thought_signature}
+                                if tc.thought_signature
+                                else {}
+                            ),
+                        }
                         for tc in llm_resp.tool_calls
                     ],
                 }
             )
 
             for tc in llm_resp.tool_calls:
+                call_sig = (tc.name, json.dumps(tc.arguments, sort_keys=True, default=str))
+                is_duplicate = call_sig in seen_calls_in_turn
+                seen_calls_in_turn.add(call_sig)
+                tool_calls_count += 1
                 yield _sse(
                     "tool_call",
                     {
@@ -277,26 +393,53 @@ async def run_agent_stream(
                     },
                 )
 
-                tool_db = _session_factory()
-                try:
-                    tool_user = tool_db.get(User, user_id)
-                    if tool_user is None:
-                        is_error, result = True, {
-                            "error": "USER_NOT_FOUND",
-                            "message": "Authenticated user not found.",
-                            "details": {},
-                        }
-                    else:
-                        is_error, result = execute_mcp_tool(
-                            tool_db, tool_user, tc.name, tc.arguments
-                        )
-                        if tc.name in CART_AFFECTING_TOOLS and not is_error:
-                            cart_snapshot = cart_service.view_cart(tool_db, tool_user).model_dump(
-                                mode="json"
+                if is_duplicate:
+                    is_error = True
+                    result = {
+                        "error": "DUPLICATE_TOOL_CALL",
+                        "message": (
+                            f"You already called {tc.name} with these exact arguments in this turn. "
+                            "Do not repeat it — use the previous result, try a different filter, "
+                            "or respond to the user now."
+                        ),
+                    }
+                elif previewed_this_turn and tc.name in {"confirm_high_value", "place_order"}:
+                    is_error = True
+                    result = {
+                        "error": "USER_CONFIRMATION_REQUIRED",
+                        "message": (
+                            "Cannot call confirm_high_value or place_order in the same turn as "
+                            "preview_order. Present the preview details and warnings to the user "
+                            "and wait for their explicit reply in the next turn."
+                        ),
+                    }
+                else:
+                    tool_db = _session_factory()
+                    try:
+                        tool_user = tool_db.get(User, user_id)
+                        if tool_user is None:
+                            is_error, result = True, {
+                                "error": "USER_NOT_FOUND",
+                                "message": "Authenticated user not found.",
+                                "details": {},
+                            }
+                        else:
+                            is_error, result = execute_mcp_tool(
+                                tool_db,
+                                tool_user,
+                                tc.name,
+                                tc.arguments,
+                                extra_allergens=active_extra_allergens,
                             )
-                            yield _sse("cart", cart_snapshot)
-                finally:
-                    tool_db.close()
+                            if tc.name == "preview_order" and not is_error:
+                                previewed_this_turn = True
+                            if tc.name in CART_AFFECTING_TOOLS and not is_error:
+                                cart_snapshot = cart_service.view_cart(tool_db, tool_user).model_dump(
+                                    mode="json"
+                                )
+                                yield _sse("cart", cart_snapshot)
+                    finally:
+                        tool_db.close()
 
                 yield _sse(
                     "tool_result",

@@ -92,6 +92,7 @@ def add_to_cart(
     dish_id: str,
     quantity: int = 1,
     clear_existing: bool = False,
+    extra_allergens: list[str] | set[str] | None = None,
 ) -> CartResponse:
     dish = session.get(Dish, dish_id)
     if dish is None:
@@ -112,7 +113,7 @@ def add_to_cart(
         )
 
     ensure_restaurant_open(restaurant)
-    ensure_dish_allowed_for_user(dish, user)
+    ensure_dish_allowed_for_user(dish, user, extra_allergens=extra_allergens)
 
     cart = get_or_create_cart(session, user)
     # Lock the cart row and reload committed state so concurrent adds serialize

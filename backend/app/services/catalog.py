@@ -80,7 +80,9 @@ def search_restaurants(
     if effective_city:
         stmt = stmt.where(func.lower(Restaurant.city) == effective_city.lower())
     if cuisine:
-        stmt = stmt.where(func.lower(Restaurant.cuisine) == cuisine.strip().lower())
+        cuisine_term = cuisine.strip().lower()
+        # Substring match so "dessert" matches "Desserts" and "south" matches "South Indian".
+        stmt = stmt.where(func.lower(Restaurant.cuisine).like(f"%{cuisine_term}%"))
     if max_price_band is not None:
         stmt = stmt.where(Restaurant.price_band <= max_price_band)
     if min_rating is not None:
@@ -89,17 +91,26 @@ def search_restaurants(
         stmt = stmt.where(Restaurant.is_open.is_(is_open))
 
     if query and query.strip():
-        pattern = f"%{query.strip().lower()}%"
-        dish_match_ids = (
-            select(Dish.restaurant_id)
-            .where(func.lower(Dish.name).like(pattern))
-            .distinct()
-        )
-        stmt = stmt.where(
-            func.lower(Restaurant.name).like(pattern)
-            | func.lower(Restaurant.cuisine).like(pattern)
-            | Restaurant.id.in_(dish_match_ids)
-        )
+        from sqlalchemy import or_
+
+        # Match either the full phrase or individual meaningful tokens (e.g. "sweet cake gulab")
+        tokens = [t for t in query.strip().lower().split() if len(t) >= 3]
+        patterns = [f"%{query.strip().lower()}%"]
+        for tok in tokens[:5]:
+            p = f"%{tok}%"
+            if p not in patterns:
+                patterns.append(p)
+        clauses = []
+        for pattern in patterns:
+            dish_match_ids = (
+                select(Dish.restaurant_id)
+                .where(func.lower(Dish.name).like(pattern))
+                .distinct()
+            )
+            clauses.append(func.lower(Restaurant.name).like(pattern))
+            clauses.append(func.lower(Restaurant.cuisine).like(pattern))
+            clauses.append(Restaurant.id.in_(dish_match_ids))
+        stmt = stmt.where(or_(*clauses))
 
     restaurants = list(session.scalars(stmt).all())
     prep_map = _restaurant_prep_map(session, [r.id for r in restaurants])

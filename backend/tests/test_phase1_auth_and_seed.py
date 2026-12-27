@@ -91,7 +91,8 @@ def test_signup_login_duplicate_and_auth_guards(client: TestClient) -> None:
     assert ok_login.status_code == 200
     assert ok_login.json()["user"]["email"] == "alice@example.com"
 
-    # Missing / invalid bearer token -> 401
+    # Missing / invalid bearer token -> 401 (clear cookie jar to simulate anonymous client)
+    client.cookies.clear()
     assert client.get("/api/auth/me").status_code == 401
     assert client.get("/api/auth/me", headers={"Authorization": "Bearer not-a-jwt"}).status_code == 401
 
