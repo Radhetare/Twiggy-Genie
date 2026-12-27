@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { api, streamChat } from "./api";
+import { api, streamChat, UnauthorizedError } from "./api";
 import Markdown from "./Markdown";
 import type {
   Cart,
@@ -254,6 +254,10 @@ export default function App() {
           ),
       });
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        logout(err.message);
+        return;
+      }
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId

@@ -149,6 +149,13 @@ export interface StreamHandlers {
   onError: (message: string) => void;
 }
 
+export class UnauthorizedError extends Error {
+  constructor(message = "Your session expired. Please sign in again.") {
+    super(message);
+    this.name = "UnauthorizedError";
+  }
+}
+
 export async function streamChat(
   token: string,
   message: string,
@@ -165,6 +172,9 @@ export async function streamChat(
     body: JSON.stringify({ message, session_id: sessionId }),
   });
 
+  if (resp.status === 401) {
+    throw new UnauthorizedError();
+  }
   if (!resp.ok || !resp.body) {
     throw new Error(`Chat request failed (${resp.status})`);
   }
