@@ -74,6 +74,7 @@ def create_app() -> FastAPI:
     application.include_router(profile.router, prefix="/api")
     application.include_router(eval_token.router, prefix="/api")
     application.include_router(restaurants.router, prefix="/api")
+    application.include_router(restaurants.suggestions_router, prefix="/api")
     application.include_router(cart.router, prefix="/api")
     application.include_router(orders.router, prefix="/api")
     application.include_router(chat.router, prefix="/api")

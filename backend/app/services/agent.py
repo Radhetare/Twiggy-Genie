@@ -20,7 +20,8 @@ from app.db.session import SessionLocal
 from app.services import cart as cart_service
 from app.services import catalog as catalog_service
 from app.services import orders as orders_service
-from app.services.allergen_guard import detect_allergen_keywords
+from app.services.allergen_guard import detect_allergen_keywords, detect_hinglish_hints
+from app.services.context_suggestions import fetch_weather, get_time_bucket
 from app.services.guardrails import GuardrailViolationError
 from app.services.llm import LLMUnavailableError, TOOL_DEFINITIONS, call_with_fallback
 
@@ -290,7 +291,14 @@ def build_system_prompt(user: User) -> str:
         "10. If no matching restaurant or dish is found after 2 attempts, STOP searching "
         "immediately, explain honestly what isn't available, and suggest the closest alternative. "
         "Unsupported diets/items (vegan, keto, halal, pizza, burger, coffee, cake) are not in the "
-        "catalog — say so honestly instead of guessing."
+        "catalog — say so honestly instead of guessing.\n"
+        "11. Hinglish support: If the user writes in Hinglish (Hindi in Latin script, e.g. "
+        "'bina moongphali kuch teekha veg lao'), understand it naturally and reply in friendly "
+        "Hinglish using the exact same structured tools and code-level guardrails.\n"
+        "12. Sequential multi-restaurant orders: Each individual order/cart holds items from "
+        "one restaurant, so when a user wants dishes from Restaurant A and then Restaurant B, "
+        "preview and place Order 1 (which empties the cart), then help them add items from "
+        "Restaurant B and preview Order 2."
     )
 
 
@@ -516,6 +524,20 @@ async def run_agent_stream(
 
         active_extra_allergens = set(stored_extra)
         system_prompt = build_system_prompt(user) + _build_preference_memory(session, user_id)
+        time_bucket = get_time_bucket()
+        weather = fetch_weather(user.lat, user.lng)
+        weather_text = (
+            f"{weather['temp_c']}°C, {weather['condition']}"
+            if weather.get("temp_c") is not None
+            else weather["condition"]
+        )
+        system_prompt += f"\nContext: time={time_bucket}, weather={weather_text} in {user.city}."
+
+        hinglish_hints = detect_hinglish_hints(message)
+        if hinglish_hints:
+            system_prompt += f"\nDetected intent hints: {json.dumps(hinglish_hints)}."
+            if hinglish_hints.get("reply_in_hinglish"):
+                system_prompt += " Reply in friendly Hinglish matching the user's tone."
         if active_extra_allergens:
             system_prompt += (
                 f"\nIn-message allergen restriction detected: [{', '.join(sorted(active_extra_allergens))}]. "

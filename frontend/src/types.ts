@@ -93,6 +93,27 @@ export interface StoredChatMessage {
   created_at: string;
 }
 
+export interface ContextSuggestionDish {
+  dish_id: string;
+  name: string;
+  restaurant_name: string;
+  price: number;
+  spice_level: number;
+  eta_minutes: number | null;
+}
+
+export interface ContextSuggestions {
+  city: string;
+  time_bucket: string;
+  weather: {
+    temp_c: number | null;
+    condition: string;
+    source: string;
+  };
+  reason: string;
+  dishes: ContextSuggestionDish[];
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "error";

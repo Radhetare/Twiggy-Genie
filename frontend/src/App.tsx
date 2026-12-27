@@ -1,10 +1,12 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { api, streamChat, UnauthorizedError } from "./api";
 import Markdown from "./Markdown";
+import { useVoice } from "./useVoice";
 import type {
   Cart,
   ChatMessage,
   ChatSessionSummary,
+  ContextSuggestions,
   DietType,
   Order,
   OrderPreview,
@@ -18,7 +20,8 @@ const SESSION_IDLE_MS = 2 * 60 * 1000; // 2 minutes inactivity auto-logout
 const LAST_ACTIVE_KEY = "tg_last_active";
 const SUGGESTIONS = [
   "Show open restaurants in my city",
-  "Find high-rated veg food under ₹500",
+  "Find high-rated food under ₹500",
+  "Bina moongphali kuch teekha veg lao",
   "View my cart and preview order",
 ];
 
@@ -68,6 +71,9 @@ export default function App() {
   const [chatsOpen, setChatsOpen] = useState(false);
   const [ordersOpen, setOrdersOpen] = useState(false);
   const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
+  const [contextSuggestions, setContextSuggestions] = useState<ContextSuggestions | null>(null);
+  const [voiceReply, setVoiceReply] = useState(false);
+  const voice = useVoice();
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -125,6 +131,7 @@ export default function App() {
         setBudget(String(profile.default_budget));
         setCart(cartData);
         setOrders(orderList);
+        api.getSuggestions(token).then(setContextSuggestions).catch(() => {});
       })
       .catch(() => {
         localStorage.removeItem("tg_token");
@@ -230,6 +237,7 @@ export default function App() {
 
   async function sendMessage(text: string) {
     if (!token || !text.trim() || sending) return;
+    if (voice.listening) voice.stopListening();
     setInput("");
     setSending(true);
     setSideError("");
@@ -243,6 +251,7 @@ export default function App() {
     ]);
 
     try {
+      let fullAssistantText = "";
       await streamChat(token, text, sessionId, {
         onMeta: (sid) => setSessionId(sid),
         onToolCall: (data) =>
@@ -269,12 +278,14 @@ export default function App() {
                 : item
             )
           ),
-        onDelta: (chunk) =>
+        onDelta: (chunk) => {
+          fullAssistantText += chunk;
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantId ? { ...m, text: m.text + chunk } : m
             )
-          ),
+          );
+        },
         onCart: (cartData) => {
           setCart(cartData);
           setPreview(null);
@@ -288,6 +299,9 @@ export default function App() {
                 : m
             )
           );
+          if (voiceReply && fullAssistantText.trim()) {
+            voice.speak(fullAssistantText);
+          }
           api.listOrders(token).then(setOrders).catch(() => {});
         },
         onError: (msg) =>
@@ -440,6 +454,7 @@ export default function App() {
       });
       setUser(updated);
       setProfileOpen(false);
+      api.getSuggestions(token).then(setContextSuggestions).catch(() => {});
     } catch (err) {
       setSideError(err instanceof Error ? err.message : "Profile update failed");
     }
@@ -575,6 +590,16 @@ export default function App() {
           </button>
           <button
             className="btn btn-sm"
+            onClick={() => {
+              if (voiceReply) voice.stopSpeaking();
+              setVoiceReply((v) => !v);
+            }}
+            title="Toggle spoken replies"
+          >
+            {voiceReply ? "🔊 Voice On" : "🔇 Voice Off"}
+          </button>
+          <button
+            className="btn btn-sm"
             onClick={() => setTraceOpen((v) => !v)}
           >
             {traceOpen ? "Hide Trace" : `Trace (${trace.length})`}
@@ -602,6 +627,42 @@ export default function App() {
                   {user.allergens.join(", ") || "none"}), and budget (₹
                   {user.default_budget}).
                 </p>
+                {contextSuggestions && (
+                  <div className="warning-box" style={{ marginBottom: 10 }}>
+                    <strong>
+                      {contextSuggestions.weather.condition === "rainy"
+                        ? "🌧️"
+                        : contextSuggestions.weather.condition === "hot"
+                          ? "☀️"
+                          : contextSuggestions.weather.condition === "cool"
+                            ? "🌤️"
+                            : "🕒"}{" "}
+                      {contextSuggestions.weather.temp_c !== null
+                        ? `${contextSuggestions.weather.temp_c}°C · `
+                        : ""}
+                      {contextSuggestions.time_bucket.replace(/_/g, " ")}
+                    </strong>{" "}
+                    — {contextSuggestions.reason}
+                    {contextSuggestions.dishes.length > 0 && (
+                      <div className="chips" style={{ marginTop: 6 }}>
+                        {contextSuggestions.dishes.slice(0, 3).map((d) => (
+                          <button
+                            key={d.dish_id}
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              sendMessage(
+                                `Tell me about ${d.name} (${d.dish_id}) from ${d.restaurant_name}`
+                              )
+                            }
+                          >
+                            {d.name} · ₹{d.price}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="chips">
                   {SUGGESTIONS.map((s) => (
                     <button
@@ -657,9 +718,32 @@ export default function App() {
               <input
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Ask Genie to find dishes, edit your cart, or track an order…"
+                placeholder={
+                  voice.listening
+                    ? "Listening… speak your order"
+                    : "Ask Genie to find dishes, edit your cart, or track an order…"
+                }
                 disabled={sending}
               />
+              <button
+                type="button"
+                className={`btn btn-mic ${voice.listening ? "listening" : ""}`}
+                disabled={!voice.supported || sending}
+                title={
+                  voice.supported
+                    ? voice.listening
+                      ? "Stop listening"
+                      : "Speak your order (en-IN)"
+                    : "Voice input not supported in this browser"
+                }
+                onClick={() =>
+                  voice.startListening(input, (combined) => {
+                    setInput(combined);
+                  })
+                }
+              >
+                {voice.listening ? "⏹" : "🎙️"}
+              </button>
               <button className="btn btn-primary" disabled={sending || !input.trim()}>
                 Send
               </button>
